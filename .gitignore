@@ -1,0 +1,7 @@
+data/
+results/*
+!results/.gitkeep
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
