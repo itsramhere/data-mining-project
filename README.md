@@ -13,16 +13,22 @@ The full roadmap is in [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Quick start
 ```bash
-pip install -e ".[dev]"
+pip install -e ".[dev]" sentence-transformers   # CPU torch is enough
 ```
 ```bash
 python -m rmslices.data      # download + join + verify against official accuracies
 ```
 ```bash
-python -m rmslices.mining    # kill test: mine slices, validate on holdout
+python -m rmslices.download  # all per-pair results files + inventory of usable models
 ```
 ```bash
-python -m rmslices.mining --shuffle-labels   # null control (should find nothing)
+python -m rmslices.mining    # mine slices for 4 RMs (subset-adjusted), validate on holdout
+```
+```bash
+python -m rmslices.mining --shuffle-within-subset   # null control (should find nothing)
+```
+```bash
+python -m rmslices.crossmodel   # all usable RMs -> systemic blind spots
 ```
 ```bash
 pytest
@@ -30,33 +36,42 @@ pytest
 Results are written to `results/slices_<model>.csv`.
 
 ## Status
-**Phase 0 (data join): done.** For 6 RMs, our recomputed per-subset accuracy matches the
-official RewardBench numbers exactly (max difference 0.0).
+### Phase 0: data join (done)
+- All 150 published per-pair results files (debug checkpoints excluded) download and join to RewardBench (`python -m rmslices.download`, ~1 GB into `data/hf/`).
+- **138 models are usable**: the recomputed per-subset accuracy equals the official RewardBench numbers exactly. 132 of them also have numeric scores. Older DPO files have no `id` column; they are aligned by storage order, and the prompts and accuracy check confirm the alignment.
+- 12 generative judges (Gemini, Llama-3.1 Instruct, CompassJudger, Prometheus, etc.) do not reproduce their official numbers (or have none), so they are excluded. 105 models remain once the `_ref_free` variants are left out.
 
-**Kill test (week 2): passed for weak and mid-strength RMs.** Setup: depth ≤ 2, 50/50 discovery/holdout split stratified by subset, one-sided binomial test, BH at q < 0.05.
+### Weeks 3-4: subset-adjusted mining + richer features (done)
+- **Features:** 70 per pair. Regex/count features, readability (built-in Flesch), MiniLM embedding similarity (chosen-rejected, prompt-chosen, prompt-rejected) and 20 prompt-topic clusters labelled by TF-IDF.
+- **Subset-adjusted quality (default):** the error is compared to what the pair's RewardBench subset predicts, so slices that only re-discover a subset (e.g. math-prm) score ~0. The holdout test is a one-sided z-test against that baseline, with BH correction.
 
-| RM | Base acc. | Significant slices (holdout) | Biggest accuracy drop | Excess error beyond subset mix |
+| RM | Base acc. | Significant slices: plain WRAcc | Significant slices: subset-adjusted | Top adjusted slice (excess error) |
 |---|---|---|---|---|
-| weqweasdas/RM-Gemma-2B | 0.671 | 20/20 | −36 pts (`d_words <= -7 AND c_digit_frac <= 0.045`) | +12 pts |
-| OpenAssistant/deberta-v3-large-v2 | 0.595 | 20/20 | −35 pts (mostly math-prm) | ≈ 0 to +5 pts |
-| Ray2333/GRM-Gemma-2B | 0.850 | 3/20 | −5 pts | +4 pts |
-| Skywork-Reward-Llama-3.1-8B | 0.933 | 6/20 | −5 pts | ≈ +1 pt |
-| *any of the above, labels shuffled* | | **0/20** | | |
+| weqweasdas/RM-Gemma-2B | 0.671 | 20/20 | 20/20 | `c_lines <= 1 AND r_lines > 1` (+15 pts) |
+| Ray2333/GRM-Gemma-2B | 0.850 | 15/20 | 19/20 | `d_avg_word_len <= 0 AND r_avg_word_len > 4.98` (+7 pts) |
+| OpenAssistant/deberta-v3-large-v2 | 0.595 | 20/20 | **0/20** | its "slices" were subset effects |
+| Skywork-Reward-Llama-3.1-8B | 0.933 | 10/20 | **0/20** | no surface-feature blind spot |
+| null: labels shuffled globally | | | 0/20 (all 4) | |
+| null: labels shuffled within subsets | | | 0/20 (all 4) | |
 
-Takeaways for the next phase:
-1. A plain WRAcc search largely **re-discovers benchmark subsets** (e.g. math-prm). The
-   "excess vs subset mix" column shows this. The next step is a subset-conditioned quality
-   function (error relative to the slice's subset-expected error) or mining within subsets.
-2. A real length/format bias survives this control for weaker RMs: slices where the
-   *chosen answer is shorter* lose up to 12 points beyond what their subset mix predicts.
-3. Strong RMs (Skywork) have only small slices on these surface features. The plan's
-   embedding/topic features and the `raw` split are the next levers.
+### Weeks 5-7 (first pass): cross-model blind spots (done)
+`python -m rmslices.crossmodel` mines all 105 models (~12 min on CPU). It pools the 684 significant slices, tests every slice on every model (BH over the whole 684 x 105 matrix), groups near-duplicate slices into 136 families, and runs FP-Growth over the families each model fails.
+
+- **The most systemic blind spot:** the *preferred answer is shorter and uses shorter / simpler words than the rejected one* (`d_words <= -7 AND d_avg_word_len <= 0`). 56 of 105 RMs (53%) fail it significantly, with +6.5 pts excess error on average beyond the subset baseline. Related families (chosen more readable, chosen single-line vs multi-line rejected) are failed by 50-67% of models.
+- FP-Growth finds that these length / word-sophistication / readability families co-occur in ~46% of models. It is one shared "verbose and fancy beats short and plain" bias, not four separate ones.
+- Weak and mid-strength RMs (accuracy < 0.9) each have ~10 significant slices. The strongest 13 (> 0.9) have ~5.5.
+- Outputs: `results/crossmodel/{per_model,matrix,slice_prevalence,families,frequent_slice_sets}.csv`.
+
+Caveats to address next: the family-level "fails" counts a model if any member slice is significant, which is generous; the representative-slice numbers above are the conservative ones. Slices come from text features only, so whether the features *cause* the errors is left to the counterfactual phase (weeks 8-10).
 
 ## Layout
 ```
 src/rmslices/data.py      # loading, (id, subset) join, verification vs official numbers
-src/rmslices/features.py  # regex/count features for chosen, rejected and their deltas
-src/rmslices/mining.py    # beam-search subgroup discovery + holdout/BH validation
+src/rmslices/download.py  # fetch all results files, build data/inventory.csv
+src/rmslices/features.py  # regex/count/readability features for chosen, rejected, deltas
+src/rmslices/embed.py     # MiniLM similarity features + prompt-topic clusters
+src/rmslices/mining.py    # beam-search subgroup discovery (WRAcc / subset-adjusted) + holdout/BH
+src/rmslices/crossmodel.py# slice x model matrix, slice families, FP-Growth
 tests/                    # unit tests incl. planted-slice recovery
 docs/PLAN.md              # semester plan
 ```

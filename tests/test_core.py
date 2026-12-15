@@ -47,3 +47,26 @@ def test_beam_search_recovers_planted_slice():
 
 def test_cond_str():
     assert str(Cond("x", "<=", 3.0)) == "x <= 3"
+
+
+def test_adjusted_quality_ignores_pure_subset_effect():
+    """If errors depend only on the subset, the adjusted quality should find nothing,
+    while plain WRAcc happily reports the subset as a slice."""
+    rng = np.random.default_rng(1)
+    n = 4000
+    subset = rng.choice(["easy", "hard"], n)
+    # feature f is a perfect proxy for the subset
+    X = pd.DataFrame({"subset": subset, "f": (subset == "hard").astype(int), "g": rng.random(n)})
+    y = np.where(subset == "hard", rng.random(n) < 0.5, rng.random(n) < 0.05).astype(float)
+    p = pd.Series(y).groupby(subset).transform("mean").to_numpy()
+    conds = make_conditions(X)
+    plain = beam_search(X, y, conds, depth=1)
+    adj = beam_search(X, y, conds, depth=1, baseline=p)
+    assert str(plain[0][0][0]) == "f == 1"
+    assert all(q < 0.01 for _, _, q in adj)
+
+
+def test_categorical_conditions():
+    X = pd.DataFrame({"subset": ["a"] * 4, "topic": ["x", "y", "x", "z"]})
+    names = {str(c) for c in make_conditions(X)}
+    assert names == {"topic == x", "topic == y", "topic == z"}

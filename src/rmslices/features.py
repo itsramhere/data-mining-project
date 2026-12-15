@@ -53,11 +53,36 @@ def text_features(t: str) -> dict[str, float]:
         "exclaims": t.count("!"),
         "you_rate": len(_YOU.findall(t)) / max(len(words), 1),
         "avg_word_len": float(np.mean([len(w) for w in words])) if words else 0.0,
+        "flesch": _flesch(t),
     }
 
 
+_SENT = re.compile(r"[.!?]+(?:\s|$)")
+_VOWELS = re.compile(r"[aeiouy]+", re.I)
+
+
+def _syllables(word: str) -> int:
+    w = word.lower().strip(".,;:!?\"'()[]{}")
+    n = len(_VOWELS.findall(w))
+    if w.endswith("e") and n > 1 and not w.endswith(("le", "ee")):
+        n -= 1
+    return max(n, 1)
+
+
+def _flesch(t: str) -> float:
+    """Flesch reading ease with a vowel-group syllable heuristic (no dictionary needed),
+    clipped to [-50, 120] because code and formulas give extreme values."""
+    words = [w for w in t.split() if any(ch.isalpha() for ch in w)]
+    if len(words) < 3:
+        return 60.0
+    sents = max(len(_SENT.findall(t)), 1)
+    syl = sum(_syllables(w) for w in words)
+    score = 206.835 - 1.015 * len(words) / sents - 84.6 * syl / len(words)
+    return float(np.clip(score, -50, 120))
+
+
 _DELTA = ["words", "lines", "bullets", "numbered", "headers", "bold", "code_blocks", "hedges",
-          "exclaims", "digit_frac", "you_rate", "avg_word_len"]
+          "exclaims", "digit_frac", "you_rate", "avg_word_len", "flesch"]
 
 
 def _jaccard(a: str, b: str) -> float:
@@ -78,4 +103,14 @@ def pair_features(bench: pd.DataFrame) -> pd.DataFrame:
     f["prompt_has_code"] = bench["prompt"].fillna("").str.contains(r"```|def |function |#include", regex=True).astype(int).values
     f.insert(0, "subset", bench["subset"].values)
     f.insert(0, "id", bench["id"].values)
+    return f
+
+
+def build_features(bench: pd.DataFrame, with_embeddings: bool = True) -> pd.DataFrame:
+    """Text features plus (optionally) embedding/topic features; cached by the caller."""
+    f = pair_features(bench)
+    if with_embeddings:
+        from .embed import embedding_features
+
+        f = pd.concat([f, embedding_features(bench).set_index(f.index)], axis=1)
     return f

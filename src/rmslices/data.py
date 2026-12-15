@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -34,6 +35,9 @@ DEFAULT_MODELS = [
 
 
 def _download(path_in_repo: str) -> Path:
+    local = DATA_DIR / "hf" / path_in_repo
+    if local.exists():  # already downloaded: skip the network round-trip
+        return local
     from huggingface_hub import hf_hub_download
 
     return Path(
@@ -61,10 +65,38 @@ def _scalar(x):
     return np.nan if x is None else float(x)
 
 
+REFERENCE_ORDER_MODEL = "Skywork/Skywork-Reward-Llama-3.1-8B"
+
+
+@lru_cache(maxsize=1)
+def _reference_order() -> tuple[list, list, list[str]]:
+    """(ids, subsets, prompt prefixes) in the storage order of the reference results file."""
+    ref = json.loads(_download(f"eval-set-scores/{REFERENCE_ORDER_MODEL}.json").read_text())
+    bench = load_bench().set_index(KEY)["prompt"]
+    keys = list(zip(ref["id"], ref["subset"]))
+    prefixes = [bench.loc[k].strip()[:200] for k in keys]
+    return list(ref["id"]), list(ref["subset"]), prefixes
+
+
+def _ids_from_reference_order(d: dict) -> list[int]:
+    """Older (DPO) files have no `id` column. They are stored in the same pair order as the
+    files that do; check that (same subset sequence, prompts contained in the templated
+    prompts) and borrow the ids. The per-subset accuracy check then validates the result."""
+    ids, subsets, prefixes = _reference_order()
+    if d["subset"] != subsets:
+        raise ValueError("no id column and subset order differs from the reference file")
+    texts = d.get("prompt") or d.get("text_chosen")
+    hits = sum(p in str(t) for p, t in zip(prefixes, texts))
+    if hits < 0.995 * len(ids):
+        raise ValueError(f"no id column and only {hits}/{len(ids)} prompts align with the reference order")
+    return list(ids)
+
+
 def load_model_results(model: str) -> pd.DataFrame:
     """Per-pair results for one model: id, subset, correct (0/1), score_chosen, score_rejected, margin."""
     d = json.loads(_download(f"eval-set-scores/{model}.json").read_text())
-    out = pd.DataFrame({"id": d["id"], "subset": d["subset"], "correct": d["results"]})
+    ids = d["id"] if "id" in d else _ids_from_reference_order(d)
+    out = pd.DataFrame({"id": ids, "subset": d["subset"], "correct": d["results"]})
     if "scores_chosen" in d:
         out["score_chosen"] = [_scalar(v) for v in d["scores_chosen"]]
         out["score_rejected"] = [_scalar(v) for v in d["scores_rejected"]]

@@ -1,15 +1,23 @@
-"""Subgroup discovery on reward-model errors (own beam search, binary target, WRAcc).
+"""Subgroup discovery on reward-model errors (own beam search over conjunctions).
 
 A slice is a conjunction of conditions on discretised pair features, e.g.
-    d_words > 120  AND  c_bullets == 0
-The target is `error` (RM ranked the rejected answer at least as high as the chosen one).
+    d_words <= -7  AND  topic == t6:story/movie/sentence
+The target is `error` (the RM ranked the rejected answer at least as high as the chosen one).
 
-Statistical protocol (kill test):
-  * discovery / holdout split by pair, stratified by RewardBench subset
-  * mine on discovery, re-measure every slice on holdout
-  * one-sided binomial test on holdout, Benjamini-Hochberg over the reported slices
-  * "subset-adjusted excess": observed error minus the error expected from the slice's
-    subset mix, so slices that merely re-discover a benchmark subset are visible as such.
+Quality functions
+  wracc     n/N * (error rate in slice - overall error rate)          (classic WRAcc)
+  adjusted  n/N * mean(error - p_subset)                              (default)
+            where p_subset is the RM's error rate in the pair's RewardBench subset.
+            This is WRAcc against a subset-stratified baseline, so slices that only
+            re-discover a benchmark subset (e.g. "math-prm") score ~0.
+
+Statistical protocol
+  * 50/50 discovery/holdout split by pair, stratified by subset
+  * mine on discovery only; p_subset is also estimated on discovery only
+  * holdout test: one-sided z-test of sum(error - p_subset) against its Poisson-binomial
+    variance (adjusted) or a binomial test against the base rate (wracc)
+  * Benjamini-Hochberg over the reported slices
+  * null controls: --shuffle-labels (global) and --shuffle-within-subset (keeps subset rates)
 """
 from __future__ import annotations
 
@@ -19,10 +27,10 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from scipy.stats import binomtest
+from scipy.stats import binomtest, norm
 
 from .data import DATA_DIR, DEFAULT_MODELS, KEY, build_pairs, load_bench
-from .features import pair_features
+from .features import build_features
 
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 EXCLUDE = {"id", "subset"}
@@ -32,7 +40,7 @@ EXCLUDE = {"id", "subset"}
 class Cond:
     feature: str
     op: str  # "<=", ">", "=="
-    value: float
+    value: object
 
     def mask(self, df: pd.DataFrame) -> np.ndarray:
         x = df[self.feature].to_numpy()
@@ -43,17 +51,22 @@ class Cond:
         return x == self.value
 
     def __str__(self) -> str:
-        v = int(self.value) if float(self.value).is_integer() else round(self.value, 3)
+        v = self.value
+        if isinstance(v, float):
+            v = int(v) if v.is_integer() else round(v, 3)
         return f"{self.feature} {self.op} {v}"
 
 
 def make_conditions(feats: pd.DataFrame, n_bins: int = 5) -> list[Cond]:
-    """Binary columns -> ==0 / ==1; numeric columns -> <= q / > q at quantile cut points."""
+    """Categorical -> ==value; binary -> ==0/==1; numeric -> <=q / >q at quantile cut points."""
     conds: list[Cond] = []
     for col in feats.columns:
         if col in EXCLUDE:
             continue
         x = feats[col]
+        if x.dtype == object or isinstance(x.dtype, pd.CategoricalDtype) or pd.api.types.is_string_dtype(x):
+            conds += [Cond(col, "==", v) for v in sorted(x.dropna().unique())]
+            continue
         vals = np.unique(x.dropna())
         if len(vals) <= 1:
             continue
@@ -68,17 +81,18 @@ def make_conditions(feats: pd.DataFrame, n_bins: int = 5) -> list[Cond]:
     return conds
 
 
-def wracc(mask: np.ndarray, y: np.ndarray) -> float:
-    n = mask.sum()
-    if n == 0:
-        return -np.inf
-    return n / len(y) * (y[mask].mean() - y.mean())
-
-
 def beam_search(feats: pd.DataFrame, y: np.ndarray, conds: list[Cond], depth: int = 2,
-                beam_width: int = 30, min_support: int = 30, top_k: int = 20) -> list[tuple]:
+                beam_width: int = 30, min_support: int = 30, top_k: int = 20,
+                baseline: np.ndarray | None = None, max_overlap: float = 0.8) -> list[tuple]:
+    """Return [(rule, mask, quality)] for the top_k non-redundant slices.
+
+    quality = n/N * mean(y - baseline) over the slice; baseline defaults to the global mean
+    (= WRAcc). Pass per-row expected error (e.g. subset rates) for the adjusted quality.
+    """
+    resid = y - (np.full(len(y), y.mean()) if baseline is None else baseline)
+    N = len(y)
     masks = {c: c.mask(feats) for c in conds}
-    beam: list[tuple[tuple[Cond, ...], np.ndarray]] = [((), np.ones(len(y), bool))]
+    beam: list[tuple[tuple[Cond, ...], np.ndarray]] = [((), np.ones(N, bool))]
     seen: dict[frozenset, tuple] = {}
     for _ in range(depth):
         cand = []
@@ -91,25 +105,30 @@ def beam_search(feats: pd.DataFrame, y: np.ndarray, conds: list[Cond], depth: in
                 if key in seen:
                     continue
                 nm = m & masks[c]
-                if nm.sum() < min_support:
+                n = nm.sum()
+                if n < min_support:
                     continue
-                q = wracc(nm, y)
+                q = resid[nm].sum() / N
                 seen[key] = (rule + (c,), nm, q)
                 cand.append((q, rule + (c,), nm))
         cand.sort(key=lambda t: t[0], reverse=True)
         beam = [(r, m) for _, r, m in cand[:beam_width]]
     ranked = sorted(seen.values(), key=lambda t: t[2], reverse=True)
-    # greedy cover-redundancy filter: drop slices whose cover overlaps a kept one > 80%
     kept: list[tuple] = []
-    for rule, m, q in ranked:
+    for rule, m, q in ranked:  # greedy cover-redundancy filter
         if q <= 0:
             break
-        if any((m & km).sum() / min(m.sum(), km.sum()) > 0.8 for _, km, _ in kept):
+        if any((m & km).sum() / min(m.sum(), km.sum()) > max_overlap for _, km, _ in kept):
             continue
         kept.append((rule, m, q))
         if len(kept) >= top_k:
             break
     return kept
+
+
+def wracc(mask: np.ndarray, y: np.ndarray) -> float:
+    n = mask.sum()
+    return -np.inf if n == 0 else n / len(y) * (y[mask].mean() - y.mean())
 
 
 def bh(p: np.ndarray) -> np.ndarray:
@@ -118,8 +137,7 @@ def bh(p: np.ndarray) -> np.ndarray:
     adj = np.empty(n)
     run = 1.0
     for rank, i in enumerate(order[::-1]):
-        k = n - rank
-        run = min(run, p[i] * n / k)
+        run = min(run, p[i] * n / (n - rank))
         adj[i] = run
     return adj
 
@@ -133,76 +151,110 @@ def stratified_split(feats: pd.DataFrame, seed: int = 0) -> np.ndarray:
     return disc
 
 
+def _shuffle_within(y: np.ndarray, groups: np.ndarray, rng) -> np.ndarray:
+    y = y.copy()
+    for g in np.unique(groups):
+        idx = np.flatnonzero(groups == g)
+        y[idx] = rng.permutation(y[idx])
+    return y
+
+
 def mine_model(feats: pd.DataFrame, labels: pd.DataFrame, depth: int = 2, min_support: int = 30,
-               seed: int = 0, shuffle_labels: bool = False) -> pd.DataFrame:
+               seed: int = 0, quality: str = "adjusted", null: str | None = None,
+               top_k: int = 20) -> pd.DataFrame:
     df = feats.merge(labels[KEY + ["error"]], on=KEY, how="inner", validate="one_to_one")
     y = df["error"].to_numpy().astype(float)
-    if shuffle_labels:
-        y = np.random.default_rng(seed + 1).permutation(y)
     X = df[feats.columns]
-    disc = stratified_split(X, seed)
-    conds = make_conditions(X[disc])
-    found = beam_search(X[disc].reset_index(drop=True), y[disc], conds, depth=depth, min_support=min_support)
+    rng = np.random.default_rng(seed + 1)
+    if null == "global":
+        y = rng.permutation(y)
+    elif null == "within_subset":
+        y = _shuffle_within(y, X["subset"].to_numpy(), rng)
 
-    hold = X[~disc].reset_index(drop=True)
-    yh = y[~disc]
-    sub_rate = pd.Series(y).groupby(X["subset"].values).mean()  # per-subset error (all data)
-    exp_h = hold["subset"].map(sub_rate).to_numpy()
+    disc = stratified_split(X, seed)
+    Xd, yd = X[disc].reset_index(drop=True), y[disc]
+    Xh, yh = X[~disc].reset_index(drop=True), y[~disc]
+    sub_rate = pd.Series(yd).groupby(Xd["subset"].values).mean()  # discovery-only estimate
+    pd_ = Xd["subset"].map(sub_rate).to_numpy()
+    ph = Xh["subset"].map(sub_rate).fillna(yd.mean()).to_numpy()
+
+    found = beam_search(Xd, yd, make_conditions(Xd), depth=depth, min_support=min_support,
+                        top_k=top_k, baseline=pd_ if quality == "adjusted" else None)
     base_h = yh.mean()
     rows = []
     for rule, m_d, q in found:
-        m_h = np.logical_and.reduce([c.mask(hold) for c in rule])
-        n_h, k_h = int(m_h.sum()), int(yh[m_h].sum())
-        p = binomtest(k_h, n_h, base_h, alternative="greater").pvalue if n_h else 1.0
-        top_sub = hold.loc[m_h, "subset"].value_counts(normalize=True)
+        m_h = np.logical_and.reduce([c.mask(Xh) for c in rule])
+        n_h = int(m_h.sum())
+        if n_h == 0:
+            p = 1.0
+        elif quality == "adjusted":
+            exp, var = ph[m_h].sum(), (ph[m_h] * (1 - ph[m_h])).sum()
+            z = (yh[m_h].sum() - exp) / np.sqrt(max(var, 1e-9))
+            p = float(norm.sf(z))
+        else:
+            p = binomtest(int(yh[m_h].sum()), n_h, base_h, alternative="greater").pvalue
+        top_sub = Xh.loc[m_h, "subset"].value_counts(normalize=True)
+        rule = tuple(sorted(rule, key=str))  # canonical order: "A AND B" == "B AND A"
         rows.append({
+            "_rule": rule,
             "slice": " AND ".join(map(str, rule)),
-            "wracc_disc": q,
+            "rule_len": len(rule),
+            "quality_disc": q,
             "n_disc": int(m_d.sum()),
-            "err_disc": y[disc][m_d].mean(),
+            "err_disc": yd[m_d].mean(),
             "n_hold": n_h,
-            "err_hold": k_h / n_h if n_h else np.nan,
+            "err_hold": yh[m_h].mean() if n_h else np.nan,
             "base_err_hold": base_h,
-            "subset_expected_err_hold": exp_h[m_h].mean() if n_h else np.nan,
+            "subset_expected_err_hold": ph[m_h].mean() if n_h else np.nan,
             "p_hold": p,
+            "n_subsets": int((top_sub > 0.05).sum()) if n_h else 0,
             "top_subset": f"{top_sub.index[0]} ({top_sub.iloc[0]:.0%})" if n_h else "",
         })
     out = pd.DataFrame(rows)
     if len(out):
         out["q_bh"] = bh(out["p_hold"].to_numpy())
-        out["excess_vs_subset_mix"] = out["err_hold"] - out["subset_expected_err_hold"]
         out["acc_drop_pts"] = 100 * (out["err_hold"] - out["base_err_hold"])
+        out["excess_pts"] = 100 * (out["err_hold"] - out["subset_expected_err_hold"])
     return out
 
 
+def load_features(with_embeddings: bool = True) -> pd.DataFrame:
+    cache = DATA_DIR / ("features_emb.parquet" if with_embeddings else "features.parquet")
+    if cache.exists():
+        return pd.read_parquet(cache)
+    f = build_features(load_bench(), with_embeddings=with_embeddings)
+    f.to_parquet(cache)
+    return f
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Kill test: mine RM error slices with holdout validation.")
+    ap = argparse.ArgumentParser(description="Mine RM error slices with holdout validation.")
     ap.add_argument("--models", nargs="*", default=DEFAULT_MODELS[:3] + DEFAULT_MODELS[5:])
+    ap.add_argument("--quality", choices=["adjusted", "wracc"], default="adjusted")
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--min-support", type=int, default=30)
-    ap.add_argument("--shuffle-labels", action="store_true", help="null control: permute error labels")
+    ap.add_argument("--no-embeddings", action="store_true")
+    g = ap.add_mutually_exclusive_group()
+    g.add_argument("--shuffle-labels", action="store_true", help="null: permute error labels globally")
+    g.add_argument("--shuffle-within-subset", action="store_true", help="null: permute within each subset")
     args = ap.parse_args()
 
-    cache = DATA_DIR / "features.parquet"
-    if cache.exists():
-        feats = pd.read_parquet(cache)
-    else:
-        feats = pair_features(load_bench())
-        feats.to_parquet(cache)
+    null = "global" if args.shuffle_labels else "within_subset" if args.shuffle_within_subset else None
+    feats = load_features(not args.no_embeddings)
     pairs = build_pairs(args.models)
     RESULTS_DIR.mkdir(exist_ok=True)
-    pd.set_option("display.width", 250, "display.max_colwidth", 70)
+    pd.set_option("display.width", 250, "display.max_colwidth", 80)
     for m, lab in pairs.groupby("model"):
         res = mine_model(feats, lab, depth=args.depth, min_support=args.min_support,
-                         shuffle_labels=args.shuffle_labels)
-        tag = m.replace("/", "__") + ("_SHUFFLED" if args.shuffle_labels else "")
-        res.to_csv(RESULTS_DIR / f"slices_{tag}.csv", index=False)
-        sig = res[res["q_bh"] < 0.05] if len(res) else res
-        print(f"\n=== {m}  (base accuracy {1 - lab['error'].mean():.3f}; "
-              f"{len(sig)}/{len(res)} slices significant on holdout at BH q<0.05)")
+                         quality=args.quality, null=null)
+        tag = m.replace("/", "__") + f"_{args.quality}" + (f"_NULL-{null}" if null else "")
+        res.drop(columns="_rule", errors="ignore").to_csv(RESULTS_DIR / f"slices_{tag}.csv", index=False)
+        n_sig = int((res["q_bh"] < 0.05).sum()) if len(res) else 0
+        print(f"\n=== {m}  [{args.quality}{', null=' + null if null else ''}]  base acc "
+              f"{1 - lab['error'].mean():.3f}; {n_sig}/{len(res)} slices significant on holdout (BH q<0.05)")
         if len(res):
-            cols = ["slice", "n_hold", "acc_drop_pts", "excess_vs_subset_mix", "q_bh", "top_subset"]
-            print(res.sort_values("q_bh")[cols].head(8).round(3).to_string(index=False))
+            cols = ["slice", "n_hold", "acc_drop_pts", "excess_pts", "q_bh", "top_subset"]
+            print(res.sort_values("q_bh")[cols].head(6).round(3).to_string(index=False))
 
 
 if __name__ == "__main__":
