@@ -56,6 +56,20 @@ class Cond:
             v = int(v) if v.is_integer() else round(v, 3)
         return f"{self.feature} {self.op} {v}"
 
+    @classmethod
+    def parse(cls, text: str) -> "Cond":
+        """Inverse of __str__ (numeric thresholds are rounded to 3 decimals there)."""
+        feat, op, val = text.strip().split(" ", 2)
+        try:
+            v: object = float(val)
+        except ValueError:
+            v = val
+        return cls(feat, op, v)
+
+
+def parse_rule(slice_name: str) -> tuple[Cond, ...]:
+    return tuple(Cond.parse(part) for part in slice_name.split(" AND "))
+
 
 def make_conditions(feats: pd.DataFrame, n_bins: int = 5) -> list[Cond]:
     """Categorical -> ==value; binary -> ==0/==1; numeric -> <=q / >q at quantile cut points."""
@@ -83,11 +97,14 @@ def make_conditions(feats: pd.DataFrame, n_bins: int = 5) -> list[Cond]:
 
 def beam_search(feats: pd.DataFrame, y: np.ndarray, conds: list[Cond], depth: int = 2,
                 beam_width: int = 30, min_support: int = 30, top_k: int = 20,
-                baseline: np.ndarray | None = None, max_overlap: float = 0.8) -> list[tuple]:
+                baseline: np.ndarray | None = None, max_overlap: float = 0.8,
+                a: float = 1.0) -> list[tuple]:
     """Return [(rule, mask, quality)] for the top_k non-redundant slices.
 
-    quality = n/N * mean(y - baseline) over the slice; baseline defaults to the global mean
-    (= WRAcc). Pass per-row expected error (e.g. subset rates) for the adjusted quality.
+    quality = (n/N)^a * mean(y - baseline) over the slice; baseline defaults to the global mean.
+    a = 1 is WRAcc; a = 0.5 is proportional to a z-score and favours smaller, sharper slices
+    (WRAcc ties a slice with any superset that adds only average rows). Pass per-row expected
+    error (e.g. subset rates) for the adjusted quality.
     """
     resid = y - (np.full(len(y), y.mean()) if baseline is None else baseline)
     N = len(y)
@@ -108,7 +125,7 @@ def beam_search(feats: pd.DataFrame, y: np.ndarray, conds: list[Cond], depth: in
                 n = nm.sum()
                 if n < min_support:
                     continue
-                q = resid[nm].sum() / N
+                q = resid[nm].sum() / N if a == 1.0 else (n / N) ** a * resid[nm].mean()
                 seen[key] = (rule + (c,), nm, q)
                 cand.append((q, rule + (c,), nm))
         cand.sort(key=lambda t: t[0], reverse=True)
@@ -124,6 +141,41 @@ def beam_search(feats: pd.DataFrame, y: np.ndarray, conds: list[Cond], depth: in
         if len(kept) >= top_k:
             break
     return kept
+
+
+class StratTest:
+    """One-sided test that a slice has more errors than expected from its subset mix.
+
+    Conditions on each subset's holdout error count (the Cochran-Mantel-Haenszel /
+    stratified hypergeometric null): within subset s with N_s pairs and K_s errors, a slice
+    taking n_s pairs expects n_s K_s / N_s errors, with hypergeometric variance. Expected rates
+    come from the same data, not from the discovery half: plugging in discovery-estimated rates
+    ignores their sampling error, which inflates false positives for large slices (shown by the
+    delta = 0 runs of the planted benchmark). NaN labels (pairs a model did not score) are dropped.
+    """
+
+    def __init__(self, y: np.ndarray, strata: np.ndarray):
+        y = np.asarray(y, float)
+        self.valid = ~np.isnan(y)
+        self.y = np.where(self.valid, y, 0.0)
+        self.codes, uniq = pd.factorize(pd.Series(strata), sort=True)
+        S = len(uniq)
+        self.N = np.bincount(self.codes, weights=self.valid, minlength=S)
+        self.K = np.bincount(self.codes, weights=self.y, minlength=S)
+        self.rate = np.divide(self.K, self.N, out=np.zeros(S), where=self.N > 0)
+
+    def __call__(self, mask: np.ndarray) -> dict:
+        m = np.asarray(mask, bool) & self.valid
+        S = len(self.N)
+        n = np.bincount(self.codes[m], minlength=S).astype(float)
+        obs = float(self.y[m].sum())
+        exp = float((n * self.rate).sum())
+        fpc = np.divide(self.N - n, self.N - 1, out=np.zeros(S), where=self.N > 1)
+        var = float((n * self.rate * (1 - self.rate) * fpc).sum())
+        k = int(n.sum())
+        z = (obs - exp) / np.sqrt(var) if var > 0 else 0.0
+        return {"n": k, "obs": obs, "expected": exp, "excess_pts": 100 * (obs - exp) / max(k, 1),
+                "p": float(norm.sf(z)) if k else 1.0}
 
 
 def wracc(mask: np.ndarray, y: np.ndarray) -> float:
@@ -176,7 +228,7 @@ def mine_model(feats: pd.DataFrame, labels: pd.DataFrame, depth: int = 2, min_su
     Xh, yh = X[~disc].reset_index(drop=True), y[~disc]
     sub_rate = pd.Series(yd).groupby(Xd["subset"].values).mean()  # discovery-only estimate
     pd_ = Xd["subset"].map(sub_rate).to_numpy()
-    ph = Xh["subset"].map(sub_rate).fillna(yd.mean()).to_numpy()
+    test = StratTest(yh, Xh["subset"].to_numpy())  # holdout test conditions on holdout subset rates
 
     found = beam_search(Xd, yd, make_conditions(Xd), depth=depth, min_support=min_support,
                         top_k=top_k, baseline=pd_ if quality == "adjusted" else None)
@@ -188,9 +240,8 @@ def mine_model(feats: pd.DataFrame, labels: pd.DataFrame, depth: int = 2, min_su
         if n_h == 0:
             p = 1.0
         elif quality == "adjusted":
-            exp, var = ph[m_h].sum(), (ph[m_h] * (1 - ph[m_h])).sum()
-            z = (yh[m_h].sum() - exp) / np.sqrt(max(var, 1e-9))
-            p = float(norm.sf(z))
+            t = test(m_h)
+            p = t["p"]
         else:
             p = binomtest(int(yh[m_h].sum()), n_h, base_h, alternative="greater").pvalue
         top_sub = Xh.loc[m_h, "subset"].value_counts(normalize=True)
@@ -205,7 +256,7 @@ def mine_model(feats: pd.DataFrame, labels: pd.DataFrame, depth: int = 2, min_su
             "n_hold": n_h,
             "err_hold": yh[m_h].mean() if n_h else np.nan,
             "base_err_hold": base_h,
-            "subset_expected_err_hold": ph[m_h].mean() if n_h else np.nan,
+            "subset_expected_err_hold": test(m_h)["expected"] / n_h if n_h else np.nan,
             "p_hold": p,
             "n_subsets": int((top_sub > 0.05).sum()) if n_h else 0,
             "top_subset": f"{top_sub.index[0]} ({top_sub.iloc[0]:.0%})" if n_h else "",

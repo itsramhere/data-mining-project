@@ -21,10 +21,9 @@ import argparse
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
 
 from .data import DATA_DIR, KEY, build_pairs
-from .mining import RESULTS_DIR, bh, load_features, mine_model, stratified_split
+from .mining import RESULTS_DIR, StratTest, bh, load_features, mine_model, stratified_split
 
 OUT = RESULTS_DIR / "crossmodel"
 
@@ -45,16 +44,12 @@ def evaluate_matrix(feats: pd.DataFrame, pairs: pd.DataFrame, rules: dict[str, t
     rows = []
     for m, lab in pairs.groupby("model"):
         y = feats[KEY].merge(lab[KEY + ["error"]], on=KEY, how="left", validate="one_to_one")["error"].to_numpy(float)
-        yd, yh = y[disc], y[~disc]
-        rate = pd.Series(yd).groupby(feats.loc[disc, "subset"].values).mean()
-        ph = Xh["subset"].map(rate).to_numpy()
+        yh = y[~disc]
+        test = StratTest(yh, Xh["subset"].to_numpy())
         for name, mk in masks.items():
-            n = int(mk.sum())
-            exp, var = ph[mk].sum(), (ph[mk] * (1 - ph[mk])).sum()
-            obs = yh[mk].sum()
-            z = (obs - exp) / np.sqrt(max(var, 1e-9))
-            rows.append({"model": m, "slice": name, "n_hold": n, "base_acc": 1 - y.mean(),
-                         "excess_pts": 100 * (obs - exp) / max(n, 1), "p": float(norm.sf(z))})
+            t = test(mk)
+            rows.append({"model": m, "slice": name, "n_hold": t["n"], "base_acc": 1 - np.nanmean(y),
+                         "excess_pts": t["excess_pts"], "p": t["p"]})
     mat = pd.DataFrame(rows)
     mat["q_bh"] = bh(mat["p"].to_numpy())
     mat["fails"] = (mat["q_bh"] < 0.05) & (mat["excess_pts"] > 0)
@@ -82,7 +77,7 @@ def slice_families(feats: pd.DataFrame, rules: dict[str, tuple], prev: pd.Series
     return family
 
 
-def frequent_slice_sets(mat: pd.DataFrame, min_support: float = 0.2, max_len: int = 4) -> pd.DataFrame:
+def frequent_slice_sets(mat: pd.DataFrame, min_support: float = 0.5, max_len: int = 4) -> pd.DataFrame:
     from mlxtend.frequent_patterns import fpgrowth
 
     onehot = mat.pivot_table(index="model", columns="family", values="fails", aggfunc="any").fillna(False)
@@ -99,7 +94,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--include-ref-free", action="store_true")
-    ap.add_argument("--min-support", type=float, default=0.2, help="FP-Growth support (fraction of models)")
+    ap.add_argument("--min-support", type=float, default=0.5, help="FP-Growth support (fraction of models)")
     args = ap.parse_args()
 
     models = usable_models(args.include_ref_free)[: args.limit]

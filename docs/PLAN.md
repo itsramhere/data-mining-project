@@ -66,9 +66,9 @@ tests/                               # pytest
 | 1 ✅ | Phase 0: download data, inspect results JSON, build the join in `data.py` | Recomputed per-RM accuracy matches the RewardBench leaderboard within ±0.5 pt |
 | 2 ✅ | **Kill test:** basic features + pysubgroup on 3 RMs | At least one depth-≤2 slice with accuracy ≥15 pt below average that survives the holdout. If none, pivot to the margin target or the pref-sets data |
 | 3–4 ✅ | Full features, `synth.py` planted-slice test, `validate.py` | Miner recovers planted slices (precision/recall ≥0.8 at a 10-pt effect) |
-| 5–7 (first pass ✅) | All RMs, cross-model FP-Growth, baselines | Slice × model matrix plus a comparison table |
+| 5–7 ✅ | All RMs, cross-model FP-Growth, baselines (tree, Domino-style, fixed bias list) + planted benchmark | Slice × model matrix plus a comparison table |
 | 8–10 (built, GPU run pending) | Counterfactual edits and Colab scoring | Effect sizes with CIs for the top-10 slices |
-| 11–12 | Generalisation on pref-sets; ablations (depth, support, binning) | Replication table |
+| 11–12 (pref-sets ✅, ablations open) | Generalisation on pref-sets; ablations (depth, support, binning, quality exponent) | Replication table |
 | 13–14 | Streamlit dashboard: pick an RM → ranked slices → example pairs → live counterfactual toggle | Demo runs from cached data |
 | 15–16 | Paper and report | Draft submitted to course; target a KDD/ICDM/SDM workshop or similar |
 

@@ -11,4 +11,14 @@ results/crossmodel/*
 !results/crossmodel/families.csv
 !results/crossmodel/slice_prevalence.csv
 !results/crossmodel/frequent_slice_sets.csv
+!results/prefsets/
+results/prefsets/*
+!results/prefsets/family_replication.csv
+!results/prefsets/replication_crosstab.csv
+!results/prefsets/replication_null.csv
+!results/baselines/
+results/baselines/*
+!results/baselines/real_summary.csv
+!results/baselines/planted.csv
+!results/baselines/planted_summary.csv
 cf_results.zip
