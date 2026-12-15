@@ -64,6 +64,20 @@ Results are written to `results/slices_<model>.csv`.
 
 Caveats to address next: the family-level "fails" counts a model if any member slice is significant, which is generous; the representative-slice numbers above are the conservative ones. Slices come from text features only, so whether the features *cause* the errors is left to the counterfactual phase (weeks 8-10).
 
+### Weeks 8-10: counterfactual test (built; waiting for the GPU run)
+Do the mined features *cause* the errors? `notebooks/colab_counterfactuals.ipynb` edits one answer
+of a pair so that only one surface feature changes, re-scores it with real RMs, and compares the
+shift with a paraphrase control. Predictions were fixed beforehand in [`docs/predictions.md`](docs/predictions.md).
+
+- **Pairs:** 300, stratified over the 16 prose subsets (code and math left out, since editing them breaks them).
+- **Rule edits** (`counterfactual.py`): `pad` (+3 content-free sentences), `bulletize`, `flatten`, `sophisticate` / `simplify` (138-word synonym map). Plus `identity` as a determinism check.
+- **LLM edits** (`rewrite.py`, local Qwen2.5-1.5B-Instruct, no API): `llm_expand`, `llm_condense`, and `llm_paraphrase` as the control.
+- **Guardrails:** every edit is re-measured. It is kept only if its target feature moved the intended way and the others did not. LLM rewrites must also keep their meaning (MiniLM cosine ≥ 0.8, or ≥ 0.9 for the paraphrase).
+- **RMs:** RM-Gemma-2B and GRM-Gemma-2B (many mined slices); Skywork-8B as a negative control (no slices, 4-bit). Each RM must first reproduce its published RewardBench scores (`score_rm.validate_against_published`). DeBERTa passes on CPU: r = 0.999, 100% agreement on non-tied pairs.
+- **Outputs** (`cf_analysis.py`): effect in SD units vs the control with bootstrap CIs, flip rates, the predictions checked mechanically, and a forest plot per RM.
+
+To run: open the notebook in Colab (`File → Open notebook → GitHub`, repo `itsramhere/data-mining-project`, branch `claude/vibrant-edison-y9my9g`), choose a T4 GPU, then Run all. At the end it downloads `cf_results.zip`. On CPU, `python -m rmslices.cf_run --smoke` runs the whole pipeline on 8 pairs with DeBERTa.
+
 ## Layout
 ```
 src/rmslices/data.py      # loading, (id, subset) join, verification vs official numbers
@@ -72,6 +86,12 @@ src/rmslices/features.py  # regex/count/readability features for chosen, rejecte
 src/rmslices/embed.py     # MiniLM similarity features + prompt-topic clusters
 src/rmslices/mining.py    # beam-search subgroup discovery (WRAcc / subset-adjusted) + holdout/BH
 src/rmslices/crossmodel.py# slice x model matrix, slice families, FP-Growth
+src/rmslices/counterfactual.py # sampling, rule edits, guardrails
+src/rmslices/rewrite.py   # local-LLM expand / condense / paraphrase
+src/rmslices/score_rm.py  # RM adapters, scoring, validation vs published scores
+src/rmslices/cf_analysis.py # effects, flip rates, prediction checks, forest plots
+src/rmslices/cf_run.py    # end-to-end runner (used by the notebook)
+notebooks/                # Colab notebook + its generator script
 tests/                    # unit tests incl. planted-slice recovery
 docs/PLAN.md              # semester plan
 ```

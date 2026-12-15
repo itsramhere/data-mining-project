@@ -16,12 +16,13 @@ dependencies = [
   "scipy",
   "scikit-learn",
   "mlxtend",
+  "matplotlib",
 ]
 
 [project.optional-dependencies]
 gpu = ["transformers", "torch", "bitsandbytes", "accelerate", "sentence-transformers"]
 app = ["streamlit"]
-dev = ["pytest"]
+dev = ["pytest", "nbformat", "nbconvert", "ipykernel"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

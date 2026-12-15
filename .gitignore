@@ -11,3 +11,4 @@ results/crossmodel/*
 !results/crossmodel/families.csv
 !results/crossmodel/slice_prevalence.csv
 !results/crossmodel/frequent_slice_sets.csv
+cf_results.zip

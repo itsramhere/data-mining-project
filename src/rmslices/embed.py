@@ -22,7 +22,7 @@ def encode(texts: list[str], batch_size: int = 64) -> np.ndarray:
 
     m = SentenceTransformer(MODEL, device="cpu")
     m.max_seq_length = 256
-    return m.encode(texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=True)
+    return m.encode(texts, batch_size=batch_size, normalize_embeddings=True, show_progress_bar=len(texts) > 500)
 
 
 def cached_embeddings(bench: pd.DataFrame) -> dict[str, np.ndarray]:
