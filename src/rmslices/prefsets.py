@@ -27,7 +27,7 @@ import pandas as pd
 
 from .data import DATA_DIR, RESULTS_REPO
 from .features import pair_features
-from .mining import RESULTS_DIR, StratTest, bh, parse_rule
+from .mining import MIN_HOLD, RESULTS_DIR, StratTest, bh, parse_rule
 
 PREF_REPO = "allenai/pref-test-sets"
 PDIR = DATA_DIR / "prefsets"
@@ -192,7 +192,7 @@ def replicate(slices: pd.DataFrame, models: list[str]) -> tuple[pd.DataFrame, pd
                          "excess_pts": t["excess_pts"], "p": t["p"]})
     mat = pd.DataFrame(rows)
     mat["q_bh"] = bh(mat["p"].to_numpy())
-    mat["fails"] = (mat["q_bh"] < 0.05) & (mat["excess_pts"] > 0)
+    mat["fails"] = (mat["q_bh"] < 0.05) & (mat["excess_pts"] > 0) & (mat["n"] >= MIN_HOLD)
     return mat, pd.DataFrame({"slice": skipped})
 
 

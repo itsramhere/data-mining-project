@@ -68,7 +68,7 @@ tests/                               # pytest
 | 3–4 ✅ | Full features, `synth.py` planted-slice test, `validate.py` | Miner recovers planted slices (precision/recall ≥0.8 at a 10-pt effect) |
 | 5–7 ✅ | All RMs, cross-model FP-Growth, baselines (tree, Domino-style, fixed bias list) + planted benchmark | Slice × model matrix plus a comparison table |
 | 8–10 (built, GPU run pending) | Counterfactual edits and Colab scoring | Effect sizes with CIs for the top-10 slices |
-| 11–12 (pref-sets ✅, ablations open) | Generalisation on pref-sets; ablations (depth, support, binning, quality exponent) | Replication table |
+| 11–12 ✅ | Generalisation on pref-sets; ablations (depth, support, binning, quality exponent) | Replication table |
 | 13–14 | Streamlit dashboard: pick an RM → ranked slices → example pairs → live counterfactual toggle | Demo runs from cached data |
 | 15–16 | Paper and report | Draft submitted to course; target a KDD/ICDM/SDM workshop or similar |
 

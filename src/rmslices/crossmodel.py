@@ -23,7 +23,7 @@ import numpy as np
 import pandas as pd
 
 from .data import DATA_DIR, KEY, build_pairs
-from .mining import RESULTS_DIR, StratTest, bh, load_features, mine_model, stratified_split
+from .mining import MIN_HOLD, RESULTS_DIR, StratTest, bh, load_features, mine_model, stratified_split
 
 OUT = RESULTS_DIR / "crossmodel"
 
@@ -52,7 +52,7 @@ def evaluate_matrix(feats: pd.DataFrame, pairs: pd.DataFrame, rules: dict[str, t
                          "excess_pts": t["excess_pts"], "p": t["p"]})
     mat = pd.DataFrame(rows)
     mat["q_bh"] = bh(mat["p"].to_numpy())
-    mat["fails"] = (mat["q_bh"] < 0.05) & (mat["excess_pts"] > 0)
+    mat["fails"] = (mat["q_bh"] < 0.05) & (mat["excess_pts"] > 0) & (mat["n_hold"] >= MIN_HOLD)
     return mat
 
 
@@ -107,7 +107,7 @@ def main() -> None:
         res = mine_model(feats, lab, quality="adjusted")
         n_sig = 0
         if len(res):
-            sig = res[res["q_bh"] < 0.05]
+            sig = res[res["significant"]]
             n_sig = len(sig)
             for _, r in sig.iterrows():
                 rules.setdefault(r["slice"], r["_rule"])

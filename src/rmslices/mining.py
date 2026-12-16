@@ -4,19 +4,21 @@ A slice is a conjunction of conditions on discretised pair features, e.g.
     d_words <= -7  AND  topic == t6:story/movie/sentence
 The target is `error` (the RM ranked the rejected answer at least as high as the chosen one).
 
-Quality functions
-  wracc     n/N * (error rate in slice - overall error rate)          (classic WRAcc)
-  adjusted  n/N * mean(error - p_subset)                              (default)
-            where p_subset is the RM's error rate in the pair's RewardBench subset.
-            This is WRAcc against a subset-stratified baseline, so slices that only
-            re-discover a benchmark subset (e.g. "math-prm") score ~0.
+Quality functions (a = generality exponent, default 0.5; a = 1 gives WRAcc)
+  global    (n/N)^a * (error rate in slice - overall error rate)
+  adjusted  (n/N)^a * mean(error - p_subset)                          (default)
+            where p_subset is the RM's error rate in the pair's RewardBench subset, so
+            slices that only re-discover a benchmark subset (e.g. "math-prm") score ~0.
+  With a = 1 the quality cannot tell a slice from a superset that only adds average rows,
+  so broad supersets win; a = 0.5 (proportional to a z-score) recovers planted slices far
+  more often (docs/ablation.md).
 
 Statistical protocol
   * 50/50 discovery/holdout split by pair, stratified by subset
-  * mine on discovery only; p_subset is also estimated on discovery only
-  * holdout test: one-sided z-test of sum(error - p_subset) against its Poisson-binomial
-    variance (adjusted) or a binomial test against the base rate (wracc)
-  * Benjamini-Hochberg over the reported slices
+  * mine on discovery only; p_subset for the search is estimated on discovery only
+  * holdout test: StratTest, a stratified hypergeometric test that conditions on each
+    subset's holdout error count (adjusted), or a binomial test against the base rate (global)
+  * Benjamini-Hochberg over the reported slices; significant = q < 0.05, excess > 0, n_hold >= 15
   * null controls: --shuffle-labels (global) and --shuffle-within-subset (keeps subset rates)
 """
 from __future__ import annotations
@@ -34,6 +36,8 @@ from .features import build_features
 
 RESULTS_DIR = Path(__file__).resolve().parents[2] / "results"
 EXCLUDE = {"id", "subset"}
+DEFAULT_A = 0.5  # generality exponent of the quality; 1.0 = WRAcc (see docs/ablation.md)
+MIN_HOLD = 15    # a slice needs >= 15 holdout pairs to count as significant
 
 
 @dataclass(frozen=True)
@@ -213,7 +217,7 @@ def _shuffle_within(y: np.ndarray, groups: np.ndarray, rng) -> np.ndarray:
 
 def mine_model(feats: pd.DataFrame, labels: pd.DataFrame, depth: int = 2, min_support: int = 30,
                seed: int = 0, quality: str = "adjusted", null: str | None = None,
-               top_k: int = 20) -> pd.DataFrame:
+               top_k: int = 20, a: float = DEFAULT_A, n_bins: int = 5) -> pd.DataFrame:
     df = feats.merge(labels[KEY + ["error"]], on=KEY, how="inner", validate="one_to_one")
     y = df["error"].to_numpy().astype(float)
     X = df[feats.columns]
@@ -230,8 +234,8 @@ def mine_model(feats: pd.DataFrame, labels: pd.DataFrame, depth: int = 2, min_su
     pd_ = Xd["subset"].map(sub_rate).to_numpy()
     test = StratTest(yh, Xh["subset"].to_numpy())  # holdout test conditions on holdout subset rates
 
-    found = beam_search(Xd, yd, make_conditions(Xd), depth=depth, min_support=min_support,
-                        top_k=top_k, baseline=pd_ if quality == "adjusted" else None)
+    found = beam_search(Xd, yd, make_conditions(Xd, n_bins), depth=depth, min_support=min_support,
+                        top_k=top_k, baseline=pd_ if quality == "adjusted" else None, a=a)
     base_h = yh.mean()
     rows = []
     for rule, m_d, q in found:
@@ -266,6 +270,7 @@ def mine_model(feats: pd.DataFrame, labels: pd.DataFrame, depth: int = 2, min_su
         out["q_bh"] = bh(out["p_hold"].to_numpy())
         out["acc_drop_pts"] = 100 * (out["err_hold"] - out["base_err_hold"])
         out["excess_pts"] = 100 * (out["err_hold"] - out["subset_expected_err_hold"])
+        out["significant"] = (out["q_bh"] < 0.05) & (out["excess_pts"] > 0) & (out["n_hold"] >= MIN_HOLD)
     return out
 
 
@@ -281,9 +286,11 @@ def load_features(with_embeddings: bool = True) -> pd.DataFrame:
 def main() -> None:
     ap = argparse.ArgumentParser(description="Mine RM error slices with holdout validation.")
     ap.add_argument("--models", nargs="*", default=DEFAULT_MODELS[:3] + DEFAULT_MODELS[5:])
-    ap.add_argument("--quality", choices=["adjusted", "wracc"], default="adjusted")
+    ap.add_argument("--quality", choices=["adjusted", "global"], default="adjusted")
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--min-support", type=int, default=30)
+    ap.add_argument("--a", type=float, default=DEFAULT_A, help="generality exponent (1 = WRAcc)")
+    ap.add_argument("--n-bins", type=int, default=5, help="quantile bins per numeric feature")
     ap.add_argument("--no-embeddings", action="store_true")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--shuffle-labels", action="store_true", help="null: permute error labels globally")
@@ -297,12 +304,14 @@ def main() -> None:
     pd.set_option("display.width", 250, "display.max_colwidth", 80)
     for m, lab in pairs.groupby("model"):
         res = mine_model(feats, lab, depth=args.depth, min_support=args.min_support,
-                         quality=args.quality, null=null)
-        tag = m.replace("/", "__") + f"_{args.quality}" + (f"_NULL-{null}" if null else "")
+                         quality=args.quality, null=null, a=args.a, n_bins=args.n_bins)
+        tag = (m.replace("/", "__") + f"_{args.quality}" + ("" if args.a == DEFAULT_A else f"_a{args.a:g}")
+               + (f"_NULL-{null}" if null else ""))
         res.drop(columns="_rule", errors="ignore").to_csv(RESULTS_DIR / f"slices_{tag}.csv", index=False)
-        n_sig = int((res["q_bh"] < 0.05).sum()) if len(res) else 0
-        print(f"\n=== {m}  [{args.quality}{', null=' + null if null else ''}]  base acc "
-              f"{1 - lab['error'].mean():.3f}; {n_sig}/{len(res)} slices significant on holdout (BH q<0.05)")
+        n_sig = int(res["significant"].sum()) if len(res) else 0
+        print(f"\n=== {m}  [{args.quality}, a={args.a:g}{', null=' + null if null else ''}]  base acc "
+              f"{1 - lab['error'].mean():.3f}; {n_sig}/{len(res)} slices significant on holdout "
+              f"(BH q<0.05, excess > 0, n_hold >= {MIN_HOLD})")
         if len(res):
             cols = ["slice", "n_hold", "acc_drop_pts", "excess_pts", "q_bh", "top_subset"]
             print(res.sort_values("q_bh")[cols].head(6).round(3).to_string(index=False))

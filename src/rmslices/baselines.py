@@ -29,12 +29,11 @@ import numpy as np
 import pandas as pd
 
 from .data import DATA_DIR, DEFAULT_MODELS, KEY, build_pairs
-from .mining import (RESULTS_DIR, Cond, StratTest, beam_search, bh, load_features, make_conditions,
+from .mining import (DEFAULT_A, MIN_HOLD, RESULTS_DIR, Cond, StratTest, beam_search, bh, load_features, make_conditions,
                      stratified_split)
 
 OUT = RESULTS_DIR / "baselines"
-METHODS = ["beam", "beam_z", "tree", "domino", "fixed"]
-MIN_HOLD = 15  # a slice needs >= 15 holdout pairs to count as significant (any method)
+METHODS = ["beam", "beam_wracc", "tree", "domino", "fixed"]
 
 
 # ----------------------------------------------------------------------------- data prep
@@ -57,9 +56,10 @@ def _numeric(X: pd.DataFrame) -> pd.DataFrame:
 
 
 # ----------------------------------------------------------------------------- methods
-def slices_beam(Xd, yd, pd_, depth=2, min_support=30, top_k=20, a=1.0):
-    found = beam_search(Xd, yd, make_conditions(Xd), depth=depth, min_support=min_support,
-                        top_k=top_k, baseline=pd_, a=a)
+def slices_beam(Xd, yd, pd_, depth=2, min_support=30, top_k=20, a=DEFAULT_A, n_bins=5, beam_width=30):
+    """Our miner: subset-adjusted beam search (default quality exponent a = 0.5)."""
+    found = beam_search(Xd, yd, make_conditions(Xd, n_bins), depth=depth, min_support=min_support,
+                        top_k=top_k, baseline=pd_, a=a, beam_width=beam_width)
     return [(" AND ".join(map(str, sorted(r, key=str))), len(r),
              (lambda r=r: (lambda X: np.logical_and.reduce([c.mask(X) for c in r])))()) for r, _, _ in found]
 
@@ -150,12 +150,12 @@ def slices_fixed(*_):
     return [(name, 1, f) for name, f in FIXED_BIASES.items()]
 
 
-def slices_beam_z(Xd, yd, pd_):
-    """Beam search with the z-like quality (generality exponent a = 0.5)."""
-    return slices_beam(Xd, yd, pd_, a=0.5)
+def slices_beam_wracc(Xd, yd, pd_):
+    """The previous default: the same beam search with WRAcc (a = 1)."""
+    return slices_beam(Xd, yd, pd_, a=1.0)
 
 
-METHOD_FUNCS = {"beam": slices_beam, "beam_z": slices_beam_z, "tree": slices_tree, "domino": slices_domino, "fixed": slices_fixed}
+METHOD_FUNCS = {"beam": slices_beam, "beam_wracc": slices_beam_wracc, "tree": slices_tree, "domino": slices_domino, "fixed": slices_fixed}
 
 
 # ----------------------------------------------------------------------------- evaluation
@@ -213,38 +213,59 @@ def real(models: list[str]) -> pd.DataFrame:
     return out
 
 
-def planted(model: str, trials: int = 50, deltas=(0.0, 0.1, 0.2), seed: int = 0) -> pd.DataFrame:
-    """Semi-synthetic recovery benchmark on the real feature table."""
+def planted_tasks(model: str = "weqweasdas/RM-Gemma-2B", trials: int = 50,
+                  deltas=(0.0, 0.1, 0.2), seed: int = 0):
+    """Semi-synthetic tasks on the real feature table: (X, [(trial, rule, support, delta, y, truth)]).
+
+    Labels are resampled from `model`'s per-subset error rates, plus `delta` extra error on a
+    random 2-condition slice with 3-10% support. Numeric thresholds are drawn at a random
+    quantile in [0.1, 0.9], not at the miner's own bin edges, so no binning gets an unfair
+    head start. `truth` is the slice mask over all pairs. The same tasks are reused for
+    every method and configuration (paired comparison)."""
     feats = load_features(True)
     lab = build_pairs([model])
     df = feats.merge(lab[KEY + ["error"]], on=KEY, validate="one_to_one")
     X = df[feats.columns]
     p_sub = df.groupby("subset")["error"].transform("mean").to_numpy()
     conds = [c for c in make_conditions(X) if c.feature != "topic"]
-    masks = {c: c.mask(X) for c in conds}
     rng = np.random.default_rng(seed)
-    hold = ~stratified_split(X, 0)
-    rows = []
-    t = 0
+    tasks, t = [], 0
     while t < trials:
         a, b = rng.choice(len(conds), 2, replace=False)
-        ca, cb = conds[a], conds[b]
-        if ca.feature == cb.feature:
+        rule = []
+        for c in (conds[a], conds[b]):
+            if c.op in ("<=", ">"):
+                c = Cond(c.feature, c.op, float(np.quantile(X[c.feature], rng.uniform(0.1, 0.9))))
+            rule.append(c)
+        if rule[0].feature == rule[1].feature:
             continue
-        pm = masks[ca] & masks[cb]
+        pm = rule[0].mask(X) & rule[1].mask(X)
         if not (0.03 <= pm.mean() <= 0.10):
             continue
         t += 1
         for delta in deltas:
             y = (rng.random(len(X)) < np.clip(p_sub + delta * pm, 0, 1)).astype(float)
-            truth = pm[hold]
-            for meth, res in run_methods(X, y).items():
-                sig = res[res["significant"]] if len(res) else res
-                best = max(((m & truth).sum() / max((m | truth).sum(), 1) for m in sig["_mask"]), default=0.0)
-                rows.append({"trial": t, "planted": f"{ca} AND {cb}", "support": pm.mean(),
-                             "delta": delta, "method": meth, "best_jaccard": best,
-                             "recovered": best >= 0.5, "n_significant": len(sig)})
-        print(f"trial {t}/{trials}", flush=True)
+            tasks.append((t, " AND ".join(map(str, rule)), pm.mean(), delta, y, pm))
+    return X, tasks
+
+
+def score_recovery(res: pd.DataFrame, truth: np.ndarray) -> dict:
+    sig = res[res["significant"]] if len(res) else res
+    best = max(((m & truth).sum() / max((m | truth).sum(), 1) for m in sig["_mask"]), default=0.0)
+    return {"best_jaccard": best, "recovered": best >= 0.5, "n_significant": len(sig)}
+
+
+def planted(model: str, trials: int = 50, deltas=(0.0, 0.1, 0.2), seed: int = 0) -> pd.DataFrame:
+    """Recovery benchmark for every method on the same planted tasks."""
+    X, tasks = planted_tasks(model, trials, deltas, seed)
+    hold = ~stratified_split(X, 0)
+    rows = []
+    for t, rule, support, delta, y, truth in tasks:
+        for meth, res in run_methods(X, y).items():
+            rows.append({"trial": t, "planted": rule, "support": support, "delta": delta,
+                         "method": meth, **score_recovery(res, truth[hold])})
+        if delta == deltas[-1]:
+            print(f"trial {t}/{trials}", flush=True)
     out = pd.DataFrame(rows)
     OUT.mkdir(parents=True, exist_ok=True)
     out.to_csv(OUT / "planted.csv", index=False)

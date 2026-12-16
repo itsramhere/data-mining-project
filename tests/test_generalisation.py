@@ -106,3 +106,21 @@ def test_replication_null_destroys_gap():
     out = replication_null(both, "model", n_perm=200)
     assert out["observed_gap"] == pytest.approx(replication_gap(both["rb_fails"].values, both["fails"].values))
     assert out["p"] < 0.01 and abs(out["null_mean"]) < 0.05
+
+
+def test_ablation_grid_is_one_factor_at_a_time():
+    from rmslices.ablation import DEFAULT, GRID, configs
+
+    cfgs = configs()
+    assert cfgs[0] == ("default", DEFAULT)
+    assert len(cfgs) == 1 + sum(len(v) - 1 for v in GRID.values())
+    for factor, cfg in cfgs[1:]:
+        assert [k for k in DEFAULT if cfg[k] != DEFAULT[k]] == [factor]
+
+
+def test_mine_model_defaults_to_sharper_quality():
+    import inspect
+
+    from rmslices.mining import DEFAULT_A, mine_model
+
+    assert DEFAULT_A == 0.5 and inspect.signature(mine_model).parameters["a"].default == DEFAULT_A
