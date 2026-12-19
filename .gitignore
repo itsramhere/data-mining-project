@@ -25,4 +25,5 @@ results/baselines/*
 results/ablation/*
 !results/ablation/summary.csv
 !results/ablation/runs.csv
+!results/cf/
 cf_results.zip

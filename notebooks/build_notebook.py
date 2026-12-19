@@ -22,22 +22,23 @@ pair with real RMs, and compares the result with a paraphrase control.
 The predictions were written down beforehand in `docs/predictions.md`.
 
 **How to run:** Runtime → Change runtime type → **T4 GPU**, then Runtime → Run all.
-About 1–1.5 h for N=300 and 3 RMs. Every step is resumable: if Colab disconnects,
-re-run all and it continues where it stopped (turn on Google Drive in cell 3 to keep
-files across disconnects).
+Every step is resumable. The results of earlier runs are committed in `results/cf/`, so a
+run only does the missing work (second run: score RM-Gemma-2B and Skywork, plus 14 newly
+accepted paraphrases for GRM; about 1 h, no LLM rewriting). If Colab disconnects, re-run all and it continues where it stopped. New work is kept in Google Drive
+(`USE_DRIVE` in cell 1), so a disconnect does not lose it.
 
-**At the end**, download `cf_results.zip` (last cell) and add it to the repo or send it over."""),
+**At the end**, download `cf_results.zip` (last cell) and send it over."""),
     md("### 1. Settings"),
     code("""N_PAIRS = 300            # pairs to edit (stratified over the prose subsets)
 RMS = [
-    "weqweasdas/RM-Gemma-2B",                 # 20 mined blind-spot slices
-    "Ray2333/GRM-Gemma-2B-rewardmodel-ft",    # 19 slices
+    "weqweasdas/RM-Gemma-2B",                 # 20 mined blind-spot slices (scored in fp32)
+    "Ray2333/GRM-Gemma-2B-rewardmodel-ft",    # 0 slices under the corrected test
     "Skywork/Skywork-Reward-Llama-3.1-8B",    # 0 slices: negative control (4-bit)
 ]
 REWRITER = "Qwen/Qwen2.5-1.5B-Instruct"   # local LLM for expand / condense / paraphrase
 REWRITE_BATCH = 16
 N_VALIDATE = 200          # pairs used to check our scores against the published ones
-USE_DRIVE = False         # True: keep results in Google Drive (survives disconnects)
+USE_DRIVE = True          # keep results in Google Drive (survives disconnects; asks for permission once)
 SMOKE = False             # True: tiny CPU-sized run (N=8, 0.5B rewriter, DeBERTa) to test the notebook
 
 import os
@@ -58,6 +59,8 @@ IN_COLAB = "google.colab" in sys.modules
 if IN_COLAB:
     if not os.path.exists("data-mining-project"):
         subprocess.run(["git", "clone", "--depth", "1", "-b", \"""" + BRANCH + """\", \"""" + REPO + """\"], check=True)
+    else:  # same runtime, second run: get the latest code
+        subprocess.run(["git", "-C", "data-mining-project", "pull", "--ff-only"], check=False)
     os.chdir("data-mining-project")
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-e", ".[gpu]"], check=True)
     sys.path.insert(0, os.path.abspath("src"))
@@ -80,10 +83,16 @@ except Exception:
 
 OUT = Path("results/cf_smoke" if SMOKE else "results/cf")
 if USE_DRIVE and IN_COLAB:
+    import shutil
     from google.colab import drive
     drive.mount("/content/drive")
-    OUT = Path("/content/drive/MyDrive/rm-blindspots/cf")
+    repo_out, OUT = OUT, Path("/content/drive/MyDrive/rm-blindspots/cf")
+    OUT.mkdir(parents=True, exist_ok=True)
+    for f in repo_out.glob("*"):  # start from the committed results; never overwrite Drive files
+        if not (OUT / f.name).exists():
+            shutil.copy(f, OUT / f.name)
 OUT.mkdir(parents=True, exist_ok=True)
+print("files already there:", sorted(p.name for p in OUT.glob("*")))
 print("results go to", OUT)"""),
     md("### 4. Sample pairs and apply the rule-based edits"),
     code("""import pandas as pd
@@ -102,8 +111,8 @@ llm.groupby(["edit", "side"])["kept"].mean().unstack().round(2)"""),
     code("""edits = cf_run.step_merge(OUT, rule, llm)"""),
     md("""### 6. Score with each reward model
 For each RM we first **reproduce published RewardBench scores** for N_VALIDATE pairs
-(Pearson r ≥ 0.99 and ≥ 98% agreement on non-tied pairs). An RM that fails is skipped
-and reported in `validation.csv`."""),
+(Pearson r ≥ 0.99, or ≥ 0.97 for the 4-bit Skywork, and ≥ 98% agreement on non-tied pairs).
+An RM that fails is skipped and reported in `validation.csv`."""),
     code("""cf_run.step_score(OUT, edits, RMS, N_VALIDATE, strict=False)
 pd.read_csv(OUT / "validation.csv")"""),
     md("### 7. Results"),

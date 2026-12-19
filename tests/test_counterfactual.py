@@ -110,3 +110,38 @@ def test_cf_analysis_recovers_planted_effect(tmp_path):
     eff2, pred2 = run(tmp_path)
     assert (tmp_path / "cf_effects.csv").exists() and (tmp_path / "cf_effects_gemma.png").exists()
     assert pred2.loc[pred2["prediction"] == "P5", "result"].iloc[0] == "supported"
+
+
+PARA = ("A soft brush can help get rid of the dust. Next, use a damp cloth to pick up what is left. "
+        "You need to keep the top dry. A lot of people also put a small fan on it so it gets dry fast.")
+
+
+def test_paraphrase_tolerance_is_twenty_percent():
+    from rmslices.counterfactual import PARAPHRASE_WORD_TOL
+
+    assert PARAPHRASE_WORD_TOL == 0.20
+    assert check_edit(TEXT, PARA, "llm_paraphrase")[0]
+    assert not check_edit(TEXT, PARA + " It also helps to work slowly and carefully over every part of it.",
+                          "llm_paraphrase")[0]  # ~+35% words
+
+
+def test_recheck_applies_current_guardrail(monkeypatch):
+    from rmslices.rewrite import recheck
+
+    sample = pd.DataFrame({"id": [1], "subset": ["s"], "prompt": ["q"], "chosen": [TEXT], "rejected": ["No."]})
+    cached = pd.DataFrame({"id": [1, 1], "subset": ["s", "s"], "side": ["chosen", "chosen"],
+                           "edit": ["llm_paraphrase", "llm_paraphrase"], "prompt": ["q", "q"],
+                           "text": [PARA, PARA], "kept": [False, True], "reason": ["old", ""],
+                           "cos": [0.95, 0.5]})
+    out = recheck(cached, sample)
+    assert out["kept"].tolist() == [True, False]  # passes now; second one fails the meaning check
+    assert out["reason"].iloc[1].startswith("meaning drift") and len(out) == 2
+
+
+def test_rm_adapters_precision_settings():
+    from rmslices.score_rm import ADAPTERS
+
+    assert ADAPTERS["weqweasdas/RM-Gemma-2B"].fp32
+    sky = ADAPTERS["Skywork/Skywork-Reward-Llama-3.1-8B"]
+    assert sky.load_4bit and sky.min_r == 0.97
+    assert ADAPTERS["Ray2333/GRM-Gemma-2B-rewardmodel-ft"].min_r == 0.99

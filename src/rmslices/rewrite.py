@@ -78,6 +78,24 @@ def _cosine(a: list[str], b: list[str]) -> list[float]:
     return [float(x) for x in (ea * eb).sum(1)]
 
 
+def recheck(done: pd.DataFrame, sample: pd.DataFrame) -> pd.DataFrame:
+    """Re-apply the current guardrails to cached rewrites (e.g. after a tolerance change);
+    the stored cosine is reused, so no model is needed."""
+    if not len(done):
+        return done
+    orig = sample.melt(id_vars=["id", "subset"], value_vars=list(SIDES), var_name="side", value_name="_orig")
+    d = done.merge(orig, on=["id", "subset", "side"], how="left", validate="many_to_one")
+    kept, why = [], []
+    for o, t, e, c in zip(d["_orig"], d["text"], d["edit"], d["cos"]):
+        ok, reason = check_edit(o, t, e)
+        if ok and c < MIN_COS[e]:
+            ok, reason = False, f"meaning drift (cos {c:.2f})"
+        kept.append(ok)
+        why.append(reason)
+    d["kept"], d["reason"] = kept, why
+    return d.drop(columns="_orig")
+
+
 def make_llm_edits(sample: pd.DataFrame, rewriter: Rewriter, cache: Path,
                    edits: list[str] | None = None, batch_size: int = 16) -> pd.DataFrame:
     """Rows like counterfactual.make_rule_edits (without 'original'), resumable via cache."""

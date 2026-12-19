@@ -1,0 +1,4 @@
+model,n_pairs,pearson_r,max_abs_diff,pairwise_agreement_all,n_clear_pairs,pairwise_agreement,passed
+weqweasdas/RM-Gemma-2B,200,0.9801580645520218,2.73828125,0.92,151,0.9801324503311258,False
+Ray2333/GRM-Gemma-2B-rewardmodel-ft,200,0.9999752807264434,0.1015625,1.0,164,1.0,True
+Skywork/Skywork-Reward-Llama-3.1-8B,200,0.985228792528646,8.53125,0.98,188,0.9946808510638298,False

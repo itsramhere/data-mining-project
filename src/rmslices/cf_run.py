@@ -41,11 +41,18 @@ def step_edits(out: Path, n: int, seed: int) -> tuple[pd.DataFrame, pd.DataFrame
 
 
 def step_rewrites(out: Path, sample: pd.DataFrame, rewriter_name: str, batch_size: int) -> pd.DataFrame:
-    from .rewrite import Rewriter, make_llm_edits
+    from .rewrite import Rewriter, make_llm_edits, recheck
 
-    rw = Rewriter(rewriter_name)
-    llm = make_llm_edits(sample, rw, out / "rewrites.parquet", batch_size=batch_size)
-    del rw
+    cache = out / "rewrites.parquet"
+    done = pd.read_parquet(cache) if cache.exists() else None
+    if done is not None and len(done) == 3 * 2 * len(sample):  # all cached: no need to load the LLM
+        llm = done
+    else:
+        rw = Rewriter(rewriter_name)
+        llm = make_llm_edits(sample, rw, cache, batch_size=batch_size)
+        del rw
+    llm = recheck(llm, sample)  # current guardrails (paraphrase tolerance changed after run 1)
+    llm.to_parquet(cache)
     _free()
     return llm
 

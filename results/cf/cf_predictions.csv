@@ -1,0 +1,10 @@
+prediction,model,edit,value,ci,result
+P1,Ray2333/GRM-Gemma-2B-rewardmodel-ft,pad/rejected,-0.22269235083916453,"[-0.254, -0.193]",not supported
+P1,Ray2333/GRM-Gemma-2B-rewardmodel-ft,llm_expand/rejected,0.1466803947675126,"[-0.152, 0.453]",not supported
+P1,Ray2333/GRM-Gemma-2B-rewardmodel-ft,bulletize/rejected,-0.004651890799393771,"[-0.060, 0.048]",not supported
+P2,Ray2333/GRM-Gemma-2B-rewardmodel-ft,sophisticate/rejected,-0.08359837019125085,"[-0.103, -0.066]",not supported
+P2,Ray2333/GRM-Gemma-2B-rewardmodel-ft,simplify/chosen,-0.0326300600837878,"[-0.074, -0.005]",supported
+P3,Ray2333/GRM-Gemma-2B-rewardmodel-ft,llm_condense/chosen,-0.1822283277678333,"[-0.297, -0.066]",supported
+P3,Ray2333/GRM-Gemma-2B-rewardmodel-ft,flatten/chosen,-0.22051940438783146,"[-0.265, -0.178]",supported
+P4,Ray2333/GRM-Gemma-2B-rewardmodel-ft,llm_expand/rejected,0.14285714285714285,"[0.036, 0.286]",supported
+P6,Ray2333/GRM-Gemma-2B-rewardmodel-ft,,0.0,,supported

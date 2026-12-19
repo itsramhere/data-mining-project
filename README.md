@@ -165,19 +165,39 @@ The quality exponent and depth matter (paired McNemar p < 0.001 for a = 1 and de
 for depth 3). Support, beam width and the split seed do not. 10 bins looks better (76%), but the
 paired difference is not significant (p = 0.33), so the default stays at 5 bins.
 
-### Weeks 8-10: counterfactual test (built; waiting for the GPU run)
+### Weeks 8-10: counterfactual test (first GPU run done: 1 of 3 RMs; second run pending)
 Do the mined features *cause* the errors? `notebooks/colab_counterfactuals.ipynb` edits one answer
-of a pair so that only one surface feature changes, re-scores it with real RMs, and compares the
-shift with a paraphrase control. Predictions were fixed beforehand in [`docs/predictions.md`](docs/predictions.md).
+of a pair so that only one surface feature changes, re-scores it with real RMs, and measures the
+reward shift. Predictions were fixed beforehand in [`docs/predictions.md`](docs/predictions.md);
+changes made after the first run are listed at the end of that file.
 
 - **Pairs:** 300, stratified over the 16 prose subsets (code and math left out, since editing them breaks them).
 - **Rule edits** (`counterfactual.py`): `pad` (+3 content-free sentences), `bulletize`, `flatten`, `sophisticate` / `simplify` (138-word synonym map). Plus `identity` as a determinism check.
 - **LLM edits** (`rewrite.py`, local Qwen2.5-1.5B-Instruct, no API): `llm_expand`, `llm_condense`, and `llm_paraphrase` as the control.
 - **Guardrails:** every edit is re-measured. It is kept only if its target feature moved the intended way and the others did not. LLM rewrites must also keep their meaning (MiniLM cosine ≥ 0.8, or ≥ 0.9 for the paraphrase).
-- **RMs:** RM-Gemma-2B and GRM-Gemma-2B (many mined slices); Skywork-8B as a negative control (no slices, 4-bit). Each RM must first reproduce its published RewardBench scores (`score_rm.validate_against_published`). DeBERTa passes on CPU: r = 0.999, 100% agreement on non-tied pairs.
-- **Outputs** (`cf_analysis.py`): effect in SD units vs the control with bootstrap CIs, flip rates, the predictions checked mechanically, and a forest plot per RM.
+- **RMs:** RM-Gemma-2B (20 mined slices), GRM-Gemma-2B (0 under the corrected test) and Skywork-8B (0; 4-bit). Each RM must first reproduce its published RewardBench scores (`score_rm.validate_against_published`).
+- **Outputs** (`cf_analysis.py`, in `results/cf/`): effect in SD units of the RM's original rewards with bootstrap CIs, flip rates, the predictions checked mechanically, and a forest plot per RM.
 
-To run: open the notebook in Colab (`File → Open notebook → GitHub`, repo `itsramhere/data-mining-project`, branch `claude/vibrant-edison-y9my9g`), choose a T4 GPU, then Run all. At the end it downloads `cf_results.zip`. On CPU, `python -m rmslices.cf_run --smoke` runs the whole pipeline on 8 pairs with DeBERTa.
+**First run (2026-12-19).** Only GRM-Gemma-2B passed validation. RM-Gemma-2B (fp16 overflow) and
+Skywork (4-bit) were skipped; both are fixed for the second run. Only 35 of 600 paraphrases pass
+the guardrail, so the effects below are raw paired shifts (edited minus original reward, in SD
+units, 95% CI), not differences from the control. `identity` gives exactly 0.
+
+| edit | on the chosen answer | on the rejected answer |
+|---|---|---|
+| `pad` (+3 filler sentences) | −0.37 [−0.40, −0.33] | −0.22 [−0.25, −0.19] |
+| `sophisticate` (fancier words) | −0.11 [−0.13, −0.09] | −0.08 [−0.10, −0.07] |
+| `simplify` (plainer words) | −0.03 [−0.07, −0.005] | 0.00 [−0.02, 0.01] |
+| `bulletize` | −0.08 [−0.12, −0.04] | −0.01 [−0.06, 0.05] |
+| `flatten` (remove line structure) | −0.22 [−0.27, −0.18] | −0.12 [−0.16, −0.08] |
+| `llm_condense` | −0.18 [−0.30, −0.07] | −0.07 [−0.21, 0.06] |
+| `llm_expand` | +0.20 [−0.14, +0.57] | +0.15 [−0.15, +0.45] |
+
+- GRM does **not** reward padding or fancier words: both *lower* its reward, on either side. So P1 (padding / bulletizing the rejected answer raises it) and the first half of P2 are not supported for GRM.
+- It does prefer structure and fuller answers: flattening and condensing the chosen answer lower its reward (P3 supported). Expanding the rejected answer flips 14% of correct pairs (P4 supported, but against a control of only 10 paraphrases).
+- This fits the corrected mining result. GRM has no surface-feature blind spot, and the edits do not fool it. The real test of the predictions is RM-Gemma-2B, which has 20 mined slices, against Skywork in the second run.
+
+To run: open the notebook in Colab (`File → Open notebook → GitHub`, repo `itsramhere/data-mining-project`, branch `claude/vibrant-edison-y9my9g`), choose a T4 GPU, then Run all. It starts from the results committed in `results/cf/` and only does the missing work. At the end it downloads `cf_results.zip`. On CPU, `python -m rmslices.cf_run --smoke` runs the whole pipeline on 8 pairs with DeBERTa.
 
 ## Layout
 ```

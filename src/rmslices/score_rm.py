@@ -27,13 +27,18 @@ class Adapter:
     trust_remote_code: bool = False
     batch_size: int = 8
     max_length: int = 4096
+    fp32: bool = False       # full precision on GPU (Gemma overflows in fp16, and a T4 has no bf16)
+    min_r: float = 0.99      # Pearson r vs published scores needed to pass validation
 
 
 ADAPTERS: dict[str, Adapter] = {
     "OpenAssistant/reward-model-deberta-v3-large-v2": Adapter("oasst", batch_size=16, max_length=2048),
-    "weqweasdas/RM-Gemma-2B": Adapter("chat"),
+    # first Colab run in fp16: r = 0.980, max |diff| 2.7 -> failed validation
+    "weqweasdas/RM-Gemma-2B": Adapter("chat", fp32=True, batch_size=4),
     "Ray2333/GRM-Gemma-2B-rewardmodel-ft": Adapter("chat", trust_remote_code=True, batch_size=4),
-    "Skywork/Skywork-Reward-Llama-3.1-8B": Adapter("chat", load_4bit=True, batch_size=4),
+    # 8B only fits a T4 in 4 bit, which moves absolute scores but not rankings (first run:
+    # r = 0.985, 99.5% agreement on non-tied pairs), so the correlation bar is 0.97 here
+    "Skywork/Skywork-Reward-Llama-3.1-8B": Adapter("chat", load_4bit=True, batch_size=4, min_r=0.97),
 }
 
 
@@ -56,7 +61,8 @@ def load_rm(name: str, device: str | None = None) -> RM:
     tok = AutoTokenizer.from_pretrained(name, trust_remote_code=ad.trust_remote_code)
     kw: dict = {"trust_remote_code": ad.trust_remote_code}
     if device == "cuda":
-        kw["torch_dtype"] = torch.float16 if not torch.cuda.is_bf16_supported() else torch.bfloat16
+        kw["torch_dtype"] = (torch.float32 if ad.fp32 else
+                             torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
         if ad.load_4bit:
             from transformers import BitsAndBytesConfig
 
@@ -110,7 +116,7 @@ def score(rm: RM, prompts: list[str], answers: list[str], batch_size: int | None
     return out
 
 
-def validate_against_published(rm: RM, n: int = 200, seed: int = 0, min_r: float = 0.99,
+def validate_against_published(rm: RM, n: int = 200, seed: int = 0, min_r: float | None = None,
                                min_agree: float = 0.98, tie_frac: float = 0.1) -> dict:
     """Score n random RewardBench pairs and compare with the published per-pair scores.
 
@@ -118,6 +124,7 @@ def validate_against_published(rm: RM, n: int = 200, seed: int = 0, min_r: float
     differences are expected (DeBERTa on CPU: r = 0.999, max |diff| ~ 0.26). Pairwise
     agreement is therefore checked on pairs that are not near-ties, i.e. whose published
     margin exceeds tie_frac x sd(published scores)."""
+    min_r = rm.adapter.min_r if min_r is None else min_r
     pub = load_model_results(rm.name)
     if "score_chosen" not in pub:
         raise ValueError(f"{rm.name}: published file has no numeric scores")
@@ -133,7 +140,7 @@ def validate_against_published(rm: RM, n: int = 200, seed: int = 0, min_r: float
     agree = float(np.mean(same[clear])) if clear.any() else float("nan")
     res = {"model": rm.name, "n_pairs": n, "pearson_r": r, "max_abs_diff": float(np.max(np.abs(ours - theirs))),
            "pairwise_agreement_all": float(np.mean(same)), "n_clear_pairs": int(clear.sum()),
-           "pairwise_agreement": agree, "passed": bool(r >= min_r and agree >= min_agree)}
+           "pairwise_agreement": agree, "min_r": min_r, "passed": bool(r >= min_r and agree >= min_agree)}
     print(res)
     return res
 

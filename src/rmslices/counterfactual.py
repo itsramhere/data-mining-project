@@ -34,6 +34,7 @@ PROSE_SUBSETS = [
 ]
 RULE_EDITS = ["identity", "pad", "bulletize", "flatten", "sophisticate", "simplify"]
 LLM_EDITS = ["llm_expand", "llm_condense", "llm_paraphrase"]
+PARAPHRASE_WORD_TOL = 0.20
 SIDES = ["chosen", "rejected"]
 
 
@@ -220,7 +221,9 @@ def check_edit(orig: str, edited: str, edit: str) -> tuple[bool, str]:
     if edit == "llm_paraphrase":
         # a control that barely rewords anything would understate the RM's noise
         same = difflib.SequenceMatcher(None, orig.split(), edited.split(), autojunk=False).ratio()
-        ok = same <= 0.9 and stable_words(0.10) and abs(dl) <= 1 and abs(dlen) <= 0.5
+        # +-20% words (first run used +-10%: only 21 of 600 paraphrases survived); still well
+        # inside the length edits (pad adds >= 10 words, expand/condense move >= 30%)
+        ok = same <= 0.9 and stable_words(PARAPHRASE_WORD_TOL) and abs(dl) <= 1 and abs(dlen) <= 0.5
         return ok, "" if ok else f"paraphrase too close to original ({same:.2f}) or changed length {dw:+.0%} / lines {dl:+d}"
     raise ValueError(f"unknown edit {edit}")
 
