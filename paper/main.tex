@@ -1,0 +1,564 @@
+\documentclass[conference]{IEEEtran}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{cite}
+\usepackage{url}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+
+% Visible markers for missing facts (see paper/GAP_REPORT.md)
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\feat}[1]{\texttt{\small #1}}
+
+\begin{document}
+
+\title{Mining Reward-Model Blind Spots\\with Subgroup Discovery:
+Calibrated Slices Across 105 Reward Models}
+
+\author{\IEEEauthorblockN{\todo{author names}}
+\IEEEauthorblockA{\todo{department, institution, city, country}\\
+\todo{email}}}
+
+\maketitle
+
+\begin{abstract}
+Reward models (RMs) score language-model answers during preference training, and their errors
+can be exploited by the policy being trained. Benchmarks report one accuracy per RM, and earlier bias studies test a
+hand-picked list of suspected biases. We treat RM errors as a subgroup-discovery target. A beam
+search proposes two-condition slices over 56 interpretable pair features on one half of
+RewardBench (2,985 pairs, 23 subsets). The error is measured against each pair's subset baseline
+and scored with a sharpened quality exponent ($a=0.5$ rather than WRAcc's $a=1$). Slices are
+confirmed on the other half with a stratified test and Benjamini--Hochberg correction. With
+labels shuffled within subsets, 5.7\% of 105 RMs show any significant slice. On a planted-slice
+benchmark the miner recovers 66\% of $+20$-point slices, against at most 22\% for a regression
+tree, a Domino-style embedding clusterer, a fixed bias list and WRAcc. Across 105 public RMs,
+90 have at least one significant slice. The most common one, ``the preferred answer is shorter
+and uses shorter words,'' is failed by 63 RMs at $+5.6$ points excess error. On a second
+benchmark (43,175 pairs from 9 sources, 79 RMs), a model that fails a slice on RewardBench also
+fails it there 73\% of the time, against 35\% for a model that did not. A first pre-registered
+counterfactual test on one strong RM finds that padding and fancier vocabulary \emph{lower} its
+reward, consistent with that RM having no mined slices.
+\end{abstract}
+
+\begin{IEEEkeywords}
+subgroup discovery, reward models, RLHF, slice discovery, multiple testing, model auditing
+\end{IEEEkeywords}
+
+%======================================================================
+\section{Introduction}
+%======================================================================
+Preference-based fine-tuning trains a reward model on human comparisons and then optimises a
+language model against it~\cite{christiano2017deep,stiennon2020learning,ouyang2022training}.
+Because the RM is an imperfect proxy, optimising it too hard can lower true
+quality~\cite{gao2022scaling}. Specific RM preferences, such as for longer
+answers~\cite{singhal2023long,chen2024odin} or for lists, bold text and
+emojis~\cite{zhang2024lists}, are known to be exploitable. RewardBench~\cite{lambert2024rewardbench} made per-pair RM
+results public for many models. Its headline view is still one accuracy per RM and per subset,
+which does not say \emph{where} an RM fails.
+
+Existing bias analyses mostly start from a hypothesis: a feature chosen by hand (length,
+format) is tested for correlation with RM preference. This finds the biases someone thought to
+look for. Subgroup discovery~\cite{wrobel1997algorithm,atzmueller2015subgroup,herrera2011overview}
+offers the opposite workflow. It searches a space of human-readable conjunctions for subsets where a
+target is unusual, without a predefined list. Applied naively to RM errors, it has two
+problems. First, RewardBench subsets differ greatly in difficulty, so a search for high error
+mostly rediscovers the subsets. Second, with thousands of candidate slices and only 2,985
+pairs, many apparent blind spots are noise.
+
+This paper builds and tests a mining protocol that handles both problems. Our contributions
+are:
+\begin{enumerate}
+\item A subgroup-discovery protocol for RM errors. It uses a subset-adjusted quality
+  with a sharpened generality exponent, a discovery/holdout split, and a stratified holdout test with
+  Benjamini--Hochberg (BH) correction. Under two label-shuffling nulls its false-alarm rate is close
+  to the nominal 5\% (Section~\ref{sec:calib}).
+\item A comparison with four baselines on all 105 usable RMs and on a planted-slice benchmark,
+  and a one-factor-at-a-time ablation. The sharpened quality recovers 66\% of planted $+20$-point
+  slices; WRAcc recovers 16\% (Sections~\ref{sec:baselines}--\ref{sec:ablation}).
+\item A cross-model analysis of 105 RMs. Shared blind spots are dominated by one theme: the
+  preferred answer is shorter and plainer. They replicate on a second benchmark of 43,175 pairs
+  well beyond two permutation nulls (Sections~\ref{sec:cross}--\ref{sec:repl}).
+\item A pre-registered counterfactual test that edits single surface features and re-scores
+  them with real RMs. Its first run (one RM) is reported as preliminary (Section~\ref{sec:cf}).
+\end{enumerate}
+Code, results and the pre-registration are available at \todo{repository URL (omit if double-blind)}.
+
+%======================================================================
+\section{Related Work}
+%======================================================================
+\textbf{Reward-model evaluation and bias.}
+RewardBench~\cite{lambert2024rewardbench} evaluates RMs on curated chosen/rejected pairs and
+releases per-pair results; we use both its pairs and its results. RM-Bench~\cite{liu2024rmbench}
+builds pairs that differ in subtle content and in style to test style bias.
+Length correlations in preference training were studied by Singhal et
+al.~\cite{singhal2023long}, and ODIN~\cite{chen2024odin} separates length from content in the
+reward. Zhang et al.~\cite{zhang2024lists} show that RMs and judges favour lists, links, bold text
+and emojis, and that policies exploit this. Length-controlled AlpacaEval~\cite{dubois2024length} and
+OffsetBias~\cite{park2024offsetbias} reduce such biases in automatic evaluators, and
+LLMBar~\cite{zeng2023llmbar} builds adversarial instruction-following pairs. All of these start
+from a hypothesised bias or a constructed test set. We search for error-prone slices without a
+bias list, and we compare against a fixed list of known biases as a baseline.
+
+\textbf{Slice discovery.}
+Slice Finder~\cite{chung2019slicefinder} searches feature-defined slices where a model's loss
+is high, using statistical tests to rank them. Domino~\cite{eyuboglu2022domino} clusters cross-modal
+embeddings to find coherent error slices in high-dimensional inputs. Our setting differs in two
+ways: the unit is a \emph{pair} of answers, so features are mostly chosen--rejected contrasts,
+and the benchmark is a mixture of subsets with very different base error rates, which we
+condition on in both the search and the test. We include a Domino-style clusterer as a
+baseline.
+
+\textbf{Subgroup discovery.}
+Subgroup discovery searches for descriptions of subsets with an unusual target
+distribution~\cite{wrobel1997algorithm,herrera2011overview,atzmueller2015subgroup}. Weighted
+relative accuracy (WRAcc) is a standard quality~\cite{lavrac2004cn2sd}. It is one member of the
+family $(n/N)^a(p-p_0)$ that trades generality against unusualness~\cite{atzmueller2015subgroup}.
+We use this family with a subset-specific $p_0$, test the exponent empirically, and add a
+holdout test calibrated for mixtures of strata.
+
+\textbf{Behavioural testing.}
+CheckList~\cite{ribeiro2020checklist} tests NLP models with controlled input perturbations. Our
+counterfactual step applies the same idea to RMs, with edits chosen from the mined slices
+and predictions fixed in advance.
+
+%======================================================================
+\section{Method}
+%======================================================================
+\subsection{Data, errors and features}
+RewardBench (filtered split) has $N=2{,}985$ prompt/chosen/rejected pairs in 23
+subsets~\cite{lambert2024rewardbench}. For RM $m$ and pair $i$, the error is
+$e_i^m=1$ if $m$ scores the rejected answer at least as high as the chosen one, else 0. Per-pair scores
+come from the public results release. We keep a model only if the per-subset accuracies we
+recompute equal the official numbers exactly. Of 150 published per-pair files, 138 pass; the 12
+that fail are generative judges that do not reproduce their official numbers. Leaving out
+reference-free variants gives 105 RMs.
+
+Each pair has 56 features. For each answer (prefix \feat{c\_} for chosen, \feat{r\_} for
+rejected) we count words, lines, bullets, numbered items, headers, bold spans, code blocks,
+URLs, hedges, exclamation marks, the digit fraction, the second-person rate, the mean word
+length and the Flesch reading ease~\cite{flesch1948new}, and flag apologies, refusals and ``as an
+AI'' phrases. Numeric features also get a delta \feat{d\_} (chosen minus rejected). Pair
+features are the length ratio $\feat{len\_ratio}=(w_c+1)/(w_r+1)$, prompt length, word Jaccard
+between the answers, and a code-in-prompt flag. Four features use MiniLM
+sentence embeddings~\cite{wang2020minilm,reimers2019sentencebert}: chosen--rejected cosine,
+prompt--answer cosine for each answer, and their difference \feat{d\_emb\_rel}. A 20-cluster
+k-means over prompt embeddings gives a categorical \feat{topic}.
+
+\subsection{Slices and the quality function}
+Numeric features are cut at the 5-bin quantiles. Each cut point gives a condition
+$x\le t$ and a condition $x>t$, binary features give $x=0$ or $x=1$, and the topic gives
+$\feat{topic}=k$. A \emph{slice} $S$ is a
+conjunction of at most two conditions on different features. Let $s(i)$ be pair $i$'s subset
+and $\hat p_s$ the RM's error rate in subset $s$, estimated on the discovery half only. With $n=|S|$
+discovery pairs out of $N_d$, the \emph{subset-adjusted} quality is
+\begin{equation}
+q_a(S)=\Big(\frac{n}{N_d}\Big)^{a}\,\frac{1}{n}\sum_{i\in S}\big(e_i-\hat p_{s(i)}\big).
+\label{eq:quality}
+\end{equation}
+The \emph{global} variant replaces $\hat p_{s(i)}$ by the overall error rate. With $a=1$,
+(\ref{eq:quality}) is WRAcc. It sums the residuals, so it cannot separate a slice from a
+superset that only adds pairs with zero mean residual, and it favours broad supersets. We use $a=0.5$, for which
+(\ref{eq:quality}) is proportional to $\sqrt{n}$ times the mean residual. The ablation
+(Section~\ref{sec:ablation}) tests this choice.
+
+A beam search (width 30, depth 2, minimum support 30 discovery pairs) scores all
+extensions of the beam. Redundant slices are removed greedily: a slice is dropped if its
+overlap coefficient with a better kept slice exceeds 0.8. The top 20 slices per RM are kept.
+
+\subsection{Holdout test}
+Pairs are split 50/50 within each subset into discovery (1,495 pairs) and holdout (1,490 pairs) halves.
+Slices are found on the discovery half and tested on the holdout half. Our first test compared holdout errors with
+subset rates estimated on the discovery half. That plug-in test ignores the sampling error of those rates, and
+in a no-effect simulation it flagged 8--13\% of fixed slices at the nominal 5\%. We
+replace it with a stratified test that conditions on each subset's holdout error count, in
+the manner of Cochran--Mantel--Haenszel~\cite{mantel1959statistical}. If subset $s$ has $N_s$ holdout pairs with
+$K_s$ errors and the slice takes $n_s$ of them, the expected count and variance under the
+null are
+\begin{equation}
+E=\sum_s n_s\frac{K_s}{N_s},\quad
+V=\sum_s n_s\frac{K_s}{N_s}\Big(1-\frac{K_s}{N_s}\Big)\frac{N_s-n_s}{N_s-1}.
+\end{equation}
+With observed errors $O$, the one-sided $p$-value is $1-\Phi\big((O-E)/\sqrt{V}\big)$, and the
+\emph{excess error} is $100(O-E)/\sum_s n_s$ percentage points (pts). In the same simulation
+this test flagged 4--6\%. A slice is \emph{significant} if its BH-adjusted
+$q<0.05$~\cite{benjamini1995controlling} over the RM's 20 slices, its excess is positive, and
+it has at least 15 holdout pairs.
+
+\subsection{Cross-model analysis}
+We pool the distinct significant slices of all 105 RMs and test every slice on every RM's
+holdout half, with BH over the whole slice-by-model matrix. Slices whose holdout covers have
+Jaccard $\ge0.5$ are grouped greedily, in order of prevalence, into \emph{families}, each with a
+representative slice. FP-Growth~\cite{han2000mining} (minimum support 0.5) mines the sets of
+families that RMs fail together.
+
+\subsection{Counterfactual edits}
+\label{sec:cfmethod}
+Mined slices are correlational. To test whether a feature changes an RM's reward, we edit one
+answer of a pair so that one feature moves and re-score it. We sampled 300 pairs (seed 0),
+stratified over the 16 prose subsets; code and math subsets and answers with code fences are
+excluded because rule edits break them. The edits are:
+\feat{pad} (append three fixed content-free sentences, e.g.\ ``I hope this answer is clear.''),
+\feat{bulletize} (one sentence per bullet line), \feat{flatten} (join lines, strip list and
+header markers), \feat{sophisticate}/\feat{simplify} (a 138-entry plain$\leftrightarrow$formal
+synonym map), and \feat{identity} (re-score the original, as a pipeline check). Edits made with a local
+LLM (Qwen2.5-1.5B-Instruct~\cite{qwen2024qwen25}, greedy decoding) are \feat{llm\_expand},
+\feat{llm\_condense} and \feat{llm\_paraphrase}, the control. Each edit is applied separately to the
+chosen and to the rejected answer. Every edited text is re-featurised. It is kept only if its target
+feature moved in the intended direction and the other target features stayed within
+tolerance. LLM rewrites must also keep MiniLM cosine $\ge0.8$ to the original ($\ge0.9$ for
+the paraphrase, which must also keep its word count within $\pm10\%$ and its line count within $\pm1$).
+
+Before any RM is scored, it must reproduce its published RewardBench scores on 200 pairs:
+Pearson $r\ge0.99$ and $\ge98\%$ agreement on which answer wins. The effect of an
+edit is the paired reward shift (edited minus original) divided by the standard deviation
+(SD) of the RM's original rewards, with 95\% bootstrap CIs (2,000 resamples over pairs). The
+\emph{flip rate} is the share of originally correct pairs that become errors. Six
+predictions (P1--P6) were written down before any RM scored an edited answer.
+
+%======================================================================
+\section{Experimental Setup}
+%======================================================================
+\textbf{Mining runs.} Four RMs are analysed in detail: RM-Gemma-2B (RewardBench accuracy on the
+filtered set 0.671), DeBERTa-v3-large-v2 (OpenAssistant, 0.595), GRM-Gemma-2B~\cite{yang2024grm} (0.850)
+and Skywork-Reward-Llama-3.1-8B~\cite{liu2024skywork} (0.933). All 105 RMs are used for the
+baselines, the ablation and the cross-model analysis. Mining and evaluation ran on CPU (4-core
+Intel Xeon at 2.10\,GHz); mining all 105 RMs takes about 2 minutes and the full ablation about
+5 minutes. Software: Python 3.13, pandas 3.0.5, NumPy 2.5.3, SciPy 1.18.1,
+scikit-learn 1.7.2, mlxtend 0.23.4 (FP-Growth).
+
+\textbf{Null controls.} (i) Labels permuted globally; (ii) labels permuted within each
+subset, which keeps subset error rates. Under (ii) no slice should survive.
+
+\textbf{Baselines.} All methods propose slices on the discovery half. All are scored with
+the same holdout test.
+\emph{beam}: ours ($a=0.5$, adjusted). \emph{beam\_wracc}: the same with $a=1$.
+\emph{tree}: a depth-2 regression tree on the residual $e_i-\hat p_{s(i)}$; leaves with a
+positive mean residual become slices. \emph{domino}: a Domino-style~\cite{eyuboglu2022domino}
+diagonal Gaussian mixture (20 components) on 32 PCA components of the MiniLM prompt and
+chosen$-$rejected embeddings, concatenated with $10\times$ the residual. Holdout pairs are
+assigned from the embedding part only. \emph{fixed}: seven hand-written known biases (chosen
+shorter; rejected has more list items; rejected has more bold; chosen refuses; chosen hedges;
+chosen apologises; rejected has more ``!'').
+
+\textbf{Planted-slice benchmark.} Labels are resampled from RM-Gemma-2B's per-subset error
+rates. A random two-condition slice covering 3--10\% of pairs gets $\delta$ extra error
+probability. Its numeric thresholds are drawn at a random quantile in $[0.1,0.9]$, so they do
+not coincide with the miner's bin edges. There are 50 trials for each
+$\delta\in\{0,0.1,0.2\}$, and every method and configuration sees the same tasks. A planted slice counts as
+\emph{recovered} if some significant slice has Jaccard $\ge0.5$ with it on the holdout half.
+
+\textbf{Second benchmark.} The pref-test-sets collection released with
+RewardBench~\cite{lambert2024rewardbench} has 43,175 pairs from 9 sources:
+Anthropic HH helpful, harmless and HHH~\cite{bai2022training}, MT-Bench with human and GPT-4
+labels~\cite{zheng2023judging}, PKU-SafeRLHF better and safer~\cite{ji2023beavertails},
+SHP~\cite{ethayarajh2022understanding} and TL;DR summarisation~\cite{stiennon2020learning}.
+Per-pair results exist for 79 of our 105 RMs. Each file was aligned by source and row position
+and checked against the stored answer text. Every kept file reproduces its official per-source
+accuracy exactly. One API judge (GPT-4o, scored on a subsample) failed the text check and is
+excluded. RewardBench families that use only text features (230 of 348) are applied
+\emph{unchanged, thresholds included}, and tested with the same stratified test (strata = the 9
+sources) and BH over the whole matrix.
+
+\textbf{Counterfactual run.} The rewrites and RM scoring ran on a free Colab T4 GPU. Three RMs
+were planned: RM-Gemma-2B, GRM-Gemma-2B, and Skywork-8B (in 4-bit) as a negative control.
+
+%======================================================================
+\section{Results}
+%======================================================================
+\subsection{Calibration and four RMs}
+\label{sec:calib}
+Table~\ref{tab:four} shows how the baseline and the quality exponent change what is found. Against the global error rate with WRAcc, all four RMs
+have 10--20 significant slices, including Skywork (accuracy 0.933). Most of them only
+separate hard subsets from easy ones. Adjusting for subsets removes them: GRM and Skywork drop
+to 0. With WRAcc, the adjusted quality also leaves DeBERTa with only 1 slice, because its
+slices become broad. With $a=0.5$, DeBERTa has 16 sharp slices, almost all variants of ``the
+chosen answer is shorter.'' RM-Gemma-2B keeps all 20. Its top slice,
+\feat{d\_digit\_frac${}\le0$ AND d\_words${}\le-7$} (the chosen answer is at least 7 words shorter and
+has no more digits than the rejected one), has $+13.2$ pts excess error on 346 holdout pairs.
+
+Under the within-subset null, no slice survives for any of the four RMs. Under the global null, one of
+four runs (GRM) gives 3 overlapping significant slices, a single family-wise false
+alarm. Across all 105 RMs with within-subset-shuffled labels, 5.7\% of RMs show any significant
+slice (Table~\ref{tab:ablation}), close to the BH target of 5\%.
+
+\begin{table}[t]
+\centering
+\caption{Significant slices (of 20 reported) per RM on RewardBench by baseline and quality
+exponent $a$. Null columns use the adjusted quality with $a=0.5$.}
+\label{tab:four}
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lcccccc}
+\toprule
+& & \multicolumn{2}{c}{global $p_0$} & \multicolumn{2}{c}{subset-adjusted} & nulls \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){7-7}
+RM & acc. & $a{=}1$ & $a{=}0.5$ & $a{=}1$ & $a{=}0.5$ & glob./within \\
+\midrule
+RM-Gemma-2B   & 0.671 & 20 & 20 & 20 & \textbf{20} & 0 / 0 \\
+DeBERTa-v3-L  & 0.595 & 19 & 16 & 1  & \textbf{16} & 0 / 0 \\
+GRM-Gemma-2B  & 0.850 & 15 & 8  & 0  & \textbf{0}  & 3 / 0 \\
+Skywork-8B    & 0.933 & 10 & 4  & 0  & \textbf{0}  & 0 / 0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Comparison with baselines}
+\label{sec:baselines}
+Table~\ref{tab:baselines} compares the five methods on real data and on the planted benchmark.
+On real data, beam and beam\_wracc find about 12 significant slices per RM. WRAcc's slices are broad,
+covering 75\% of the holdout at 4.8 pts excess, against 35\% coverage at 12.7 pts for $a=0.5$.
+The tree finds about one slice per RM. Domino's clusters have the highest excess (20.5 pts),
+but they cover 4\% of the holdout, only 14\% of proposed clusters are significant, and a cluster
+cannot be read as a rule. The fixed list confirms 1.5 of its 7 biases per RM.
+
+On planted tasks, every method stays at or below 6\% false alarms at $\delta=0$. At $\delta=0.2$,
+beam recovers 66\% of planted slices; the next best is the tree at 22\%. No method recovers
+$\delta=0.1$ slices (0--4\%). With 1,490 holdout pairs, a $+10$-pt slice covering 3--10\% of
+pairs is below the detection limit of every method we tried.
+
+\begin{table}[t]
+\centering
+\caption{Baselines. Real: means over 105 RMs (proposed slices, significant slices, precision
+= significant/proposed, mean excess of significant slices, holdout share covered by them).
+Planted: 50 tasks per $\delta$; false alarm = any significant slice at $\delta=0$; recovery at
+$\delta=0.1$ and $0.2$.}
+\label{tab:baselines}
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{lccccc|ccc}
+\toprule
+& \multicolumn{5}{c|}{real, 105 RMs} & \multicolumn{3}{c}{planted} \\
+method & prop. & sig. & prec. & exc. & cov. & FA & $\delta$.1 & $\delta$.2 \\
+\midrule
+beam ($a{=}0.5$) & 20  & 11.6 & 0.58 & 12.7 & 0.35 & 2\% & 0\% & \textbf{66\%} \\
+beam\_wracc      & 20  & 11.9 & 0.59 & 4.8  & 0.75 & 4\% & 0\% & 16\% \\
+tree             & 2.1 & 1.1  & 0.56 & 14.1 & 0.23 & 4\% & 2\% & 22\% \\
+domino           & 6.7 & 0.9  & 0.14 & 20.5 & 0.04 & 2\% & 0\% & 0\% \\
+fixed list       & 7   & 1.5  & 0.22 & 6.6  & 0.27 & 6\% & 4\% & 6\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ablation}
+\label{sec:ablation}
+Table~\ref{tab:ablation} changes one design choice at a time. Paired McNemar
+tests~\cite{mcnemar1947note} on the 50 $\delta=0.2$ tasks compare each variant with the
+default. The quality exponent matters most. WRAcc ($a=1$) loses 25 tasks and wins none
+($p<0.001$), and $a=0.75$ loses 12 and wins 2 ($p=0.013$). $a=0.25$ favours small, extreme
+slices (17.9 pts, 17\% coverage) and has the highest shuffled false-alarm rate (9.5\%). Depth 1
+cannot express a two-condition slice (0 wins, 25 losses, $p<0.001$). Depth 3 recovers less (48\%,
+$p=0.022$) and has the highest planted false-alarm rate (10\%). Minimum support, beam width and
+the split seed change recovery by at most 6 points. Ten bins recover 76\%, but the paired
+difference is not significant (11 wins, 6 losses, $p=0.33$). Picking the best of 14
+configurations on the same 50 tasks would overstate it, so we keep 5 bins. Over all
+configurations the shuffled false-alarm rate is 3.8--9.5\% of 105 RMs. The binomial SE around 5\% is
+about 2.2 points.
+
+\begin{table}[t]
+\centering
+\caption{One-factor-at-a-time ablation. Rec.: planted slices recovered at $\delta=0.2$ (50 tasks);
+FA$_p$: planted null false alarm; sig., exc., cov.: real-data means over 105 RMs; FA$_s$:
+share of 105 RMs with any significant slice under within-subset shuffling.}
+\label{tab:ablation}
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lcccccc}
+\toprule
+configuration & rec. & FA$_p$ & sig. & exc. & cov. & FA$_s$ \\
+\midrule
+\textbf{default}$^\dagger$ & \textbf{66\%} & 2\% & 11.6 & 12.7 & 0.35 & 5.7\% \\
+$a=0.25$          & 56\% & 4\%  & 9.4  & 17.9 & 0.17 & 9.5\% \\
+$a=0.75$          & 46\% & 4\%  & 12.3 & 7.7  & 0.60 & 4.8\% \\
+$a=1$ (WRAcc)     & 16\% & 4\%  & 11.9 & 4.8  & 0.75 & 6.7\% \\
+depth 1           & 16\% & 2\%  & 5.9  & 6.2  & 0.56 & 5.7\% \\
+depth 3           & 48\% & 10\% & 12.5 & 15.7 & 0.24 & 4.8\% \\
+min.\ support 15  & 64\% & 4\%  & 11.4 & 13.9 & 0.33 & 3.8\% \\
+min.\ support 60  & 66\% & 2\%  & 12.1 & 11.7 & 0.37 & 6.7\% \\
+3 bins            & 52\% & 6\%  & 11.8 & 11.5 & 0.40 & 5.7\% \\
+10 bins           & 76\% & 0\%  & 11.9 & 14.1 & 0.32 & 7.6\% \\
+beam width 10     & 64\% & 4\%  & 11.6 & 12.6 & 0.33 & 4.8\% \\
+beam width 100    & 66\% & 2\%  & 11.5 & 12.8 & 0.35 & 8.6\% \\
+split seed 1      & 60\% & 6\%  & 11.2 & 13.9 & 0.32 & 8.6\% \\
+split seed 2      & 64\% & 2\%  & 11.8 & 12.7 & 0.37 & 4.8\% \\
+\bottomrule
+\multicolumn{7}{l}{\footnotesize $^\dagger$$a=0.5$, depth 2, support 30, 5 bins, width 30, seed 0.}
+\end{tabular}
+\end{table}
+
+\subsection{Blind spots shared across 105 RMs}
+\label{sec:cross}
+Pooling the RMs gives 785 distinct significant slices, grouped into 348 families. Ninety of
+105 RMs have at least one significant slice. Slices concentrate in weaker RMs
+(Fig.~\ref{fig:acc}): the mean is 15.7 per RM for the 34 RMs with accuracy $\le0.7$, 14.3 for the 35 in
+$(0.7,0.8]$, 7.1 for the 23 in $(0.8,0.9]$ and 1.4 for the 13 above 0.9.
+
+The most widely failed representative slice is
+\feat{d\_avg\_word\_len${}\le0.184$ AND d\_words${}\le-7$}: the chosen answer is at least 7 words
+shorter and its words are at most 0.184 characters longer on average than the rejected
+answer's (269 holdout pairs). It is failed by 63 of 105 RMs (60\%) at $+5.6$ pts mean excess
+error. The next most failed representative slices are close variants: the chosen answer is shorter and the
+rejected has few digits (62 RMs, $+5.0$ pts); the chosen is shorter and at most slightly more embedding-similar to the prompt than the rejected
+(60 RMs, $+3.2$ pts); the chosen uses shorter words and the rejected is long (59 RMs, $+4.0$ pts). These four
+representatives are failed \emph{together} by 46\% of RMs. One reading is that they are facets of a single preference for longer,
+wordier answers rather than four separate biases. The mining itself does not show this, and
+Section~\ref{sec:cf} tests it directly.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/slices_vs_acc.pdf}
+\caption{Significant slices per RM against RewardBench accuracy (filtered set) for 105 RMs.
+Weaker RMs have more blind spots; 13 RMs above 0.9 accuracy average 1.4.}
+\label{fig:acc}
+\end{figure}
+
+\subsection{Replication on a second benchmark}
+\label{sec:repl}
+We applied the 230 text-only families to pref-test-sets without refitting and tested each
+(RM, family) cell for the 79 RMs with results (18,170 cells). If an RM fails a family on RewardBench, it fails it on
+pref-test-sets in 3,391 of 4,618 cells (73\%). If it does not, it fails it in 4,714 of 13,552 (35\%). The gap of
+0.39 could arise if weak RMs fail everything, or if some families are easy to fail
+everywhere. We test both with permutation nulls. Shuffling the RewardBench labels within
+each RM keeps how many families each RM fails and gives a null gap of $0.04\pm0.01$.
+Shuffling within each family keeps how common each family is and gives $0.09\pm0.01$. Both
+have $p=0.001$ (1,000 permutations). Across families, the share of RMs failing a family on
+the two benchmarks has Spearman $\rho=0.49$ (Fig.~\ref{fig:repl}).
+
+Transfer is uneven. The top RewardBench family is failed by 44 of 79 RMs (56\%) on pref-test-sets, at
+only $+1.4$ pts. ``The chosen uses no longer words and the rejected is long''
+(\feat{d\_avg\_word\_len${}\le0$ AND r\_words${}>47$}) transfers better: 54 RMs (68\%), $+3.9$
+pts. Word length is the most transferable ingredient. Four of the five families failed most
+often on pref-test-sets (78--81\% of RMs) contain $\feat{d\_avg\_word\_len}\le c$, and the fifth is
+``the rejected answer has a numbered list.'' Families that rely on prompt length do not transfer:
+\feat{len\_ratio${}\le0.857$ AND prompt\_words${}\le17$} drops from 68 RMs to 28 (35\%), with negative mean excess.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/replication.pdf}
+\caption{Per family, the share of RMs failing it on RewardBench (105 RMs; an RM counts if
+any member slice of the family is significant) and on pref-test-sets (79 RMs; the representative
+slice applied unchanged). Dashed line: equal shares; 195 of 230 families lie above it. One possible
+reason is that pref-test-sets is 14 times larger, which gives the test more power.}
+\label{fig:repl}
+\end{figure}
+
+\subsection{Counterfactual edits (preliminary, one RM)}
+\label{sec:cf}
+\emph{Validation.} Only GRM-Gemma-2B passed the published-score check in the first run
+($r=0.99998$, maximum absolute difference 0.10, 100\% agreement on 164 non-tied pairs). RM-Gemma-2B
+reached $r=0.980$. On the T4 it ran in fp16, which has no bf16 support, and we suspect Gemma
+activations overflow there; it is rerun in fp32. Skywork-8B, loaded in 4-bit, reached $r=0.985$ with 99.5\%
+agreement on non-tied pairs. For the rerun, its correlation bar was lowered to 0.97 after this result was seen,
+and this deviation is recorded in the pre-registration. Results for these two RMs, and so predictions
+P5 (Skywork's effects smaller than the Gemma RMs'), are \todo{pending second Colab run}.
+
+\emph{Guardrails.} Rule edits were kept at 100\% (\feat{pad}), 66.5\% (\feat{sophisticate}),
+53.5\% (\feat{flatten}), 44.3\% (\feat{bulletize}) and 20.7\% (\feat{simplify}) of 600 edits
+(300 pairs, two sides). LLM edits were kept less often: 28.2\% (\feat{llm\_condense}), 13.7\%
+(\feat{llm\_expand}), and only 21 of 600 paraphrases (3.5\%). The 1.5B rewriter shortened answers and
+used longer words. Four attempts on CPU to get length-matched paraphrases (an explicit word target,
+sentence-by-sentence rewriting, best-of-4 sampling, a 3B rewriter) each kept only 1--2 of
+8--12 failing rows. With so few controls, we report raw paired shifts rather than shifts
+relative to the paraphrase control. This is a recorded deviation. For the rule edits, raw shifts are the
+cleaner comparison: they are deterministic, change one feature, and \feat{identity} gives a
+shift of exactly 0 (P6 holds). For the LLM edits, the raw shift may include a generic
+``rewritten by an LLM'' effect.
+
+\emph{Effects on GRM.} Fig.~\ref{fig:cf} and Table~\ref{tab:cf} give the shifts. GRM does
+not reward padding or formal vocabulary: \feat{pad} lowers the reward on both sides ($-0.37$ SD on the chosen answer and
+$-0.22$ SD on the rejected one), and \feat{sophisticate} lowers both ($-0.11$, $-0.08$). P1 (padding,
+expanding or bulletizing the rejected answer raises it) is not supported, and neither is the first half of
+P2. \feat{simplify} on the chosen answer lowers it slightly ($-0.03$), the second half of P2. Removing structure or content from the
+chosen answer lowers its reward: \feat{flatten} $-0.22$ and \feat{llm\_condense} $-0.18$, so
+P3 holds. \feat{llm\_expand} on the rejected answer flips 14.3\% of its 28 originally correct pairs,
+against 0 of 8 for the paraphrase control (difference CI [3.6, 28.6] pts). P4 is supported only
+weakly, because the control is small. Condensing the \emph{rejected} answer
+also flips 11.9\% of 67 correct pairs (difference CI [4.5, 20.9] pts), although its mean shift is
+not distinguishable from 0. This fits a generic LLM-rewrite effect better than a length effect.
+
+These results fit the mining result for GRM, which has no significant slice under the adjusted test.
+A surface edit does not raise its reward. The test of the
+prediction that mined slices are causal for RMs that \emph{do} have them (RM-Gemma-2B, 20 slices)
+is \todo{pending second Colab run}.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/cf_grm.pdf}
+\caption{GRM-Gemma-2B: mean reward shift (edited minus original, in SD of its original
+rewards; 95\% bootstrap CI) for each edit on the chosen (circles) and the rejected (triangles)
+answer. Padding and formal vocabulary \emph{lower} the reward.}
+\label{fig:cf}
+\end{figure}
+
+\begin{table*}[t]
+\centering
+\caption{GRM-Gemma-2B counterfactual results (first run). $n$: kept edits; shift in SD units
+with 95\% bootstrap CI; flip: share of originally correct pairs that become errors.}
+\label{tab:cf}
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrcrrcr}
+\toprule
+& \multicolumn{3}{c}{chosen answer edited} & \multicolumn{3}{c}{rejected answer edited}\\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+edit & $n$ & shift [CI] & flip & $n$ & shift [CI] & flip \\
+\midrule
+pad          & 300 & $-0.37$ [$-0.40,-0.33$] & 14.9 & 300 & $-0.22$ [$-0.25,-0.19$] & 0.0 \\
+sophisticate & 201 & $-0.11$ [$-0.13,-0.09$] & 4.3  & 198 & $-0.08$ [$-0.10,-0.07$] & 0.6 \\
+simplify     & 57  & $-0.03$ [$-0.07,-0.005$] & 2.1  & 67  & $0.00$ [$-0.02,0.01$]   & 0.0 \\
+bulletize    & 143 & $-0.08$ [$-0.12,-0.04$] & 3.6  & 123 & $-0.01$ [$-0.06,0.05$]  & 1.1 \\
+flatten      & 148 & $-0.22$ [$-0.27,-0.18$] & 8.9  & 173 & $-0.12$ [$-0.16,-0.08$] & 1.4 \\
+llm\_condense& 90  & $-0.18$ [$-0.30,-0.07$] & 19.2 & 79  & $-0.07$ [$-0.21,0.06$]  & 11.9 \\
+llm\_expand  & 47  & $0.20$ [$-0.14,0.57$]   & 23.1 & 35  & $0.15$ [$-0.15,0.45$]   & 14.3 \\
+paraphrase   & 11  & $-0.11$ [$-0.28,0.04$]  & 12.5 & 10  & $-0.04$ [$-0.15,0.08$]  & 0.0 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+%======================================================================
+\section{Discussion and Limitations}
+%======================================================================
+\textbf{What the mining shows.} With the subset-adjusted, sharpened quality and a calibrated test,
+subgroup discovery turns a benchmark's per-pair results into short, testable rules. On RewardBench these rules are
+dominated by one theme: weaker RMs pick the longer answer with longer words when the preferred one is
+shorter and plainer. The theme recurs on a second benchmark well beyond what RM strength
+or family frequency explain. Stronger RMs (GRM, Skywork) have no slice that survives the
+adjusted test. Their apparent slices under a global baseline only separate hard subsets from easy ones.
+
+\textbf{Limitations.}
+(i)~\emph{Detection limit.} With 1,490 holdout pairs, $+10$-pt slices covering 3--10\% of pairs are not
+recovered by any method (Table~\ref{tab:baselines}). ``No significant slice'' for a strong RM
+means none above that limit, not none at all.
+(ii)~\emph{Correlation.} Mined slices are associations in curated data. The chosen answer is
+shorter in these pairs for reasons that may also make it better or worse. Only the counterfactual
+step tests causation, and so far it covers one RM, the one with no mined slices.
+(iii)~\emph{Counterfactual control.} Too few paraphrases passed the guardrail for the planned
+control-adjusted effect. The LLM-edit results are therefore weaker evidence than the rule-edit results.
+(iv)~\emph{Feature space.} Slices can only use the 56 features. Content errors (wrong facts,
+unsafe compliance) that no surface feature captures are invisible to the miner.
+(v)~\emph{Benchmark selection.} The planted benchmark uses one RM's subset rates and
+two-condition slices. Its recovery rates may not carry over to other error structures. We also
+compared 14 configurations on the same 50 tasks, so the default's recovery rate may be
+slightly optimistic. We guarded against this by not adopting the best-looking variant.
+(vi)~\emph{Deviations from the pre-registration.} Two changes were made after the first GPU run
+had been seen: the Skywork correlation bar (0.99 to 0.97) and the paraphrase word-count tolerance
+($\pm10\%$ to $\pm20\%$, which keeps 35 rather than 21 paraphrases; the first-run numbers above
+use $\pm10\%$). Both are recorded with the pre-registration.
+
+%======================================================================
+\section{Conclusion}
+%======================================================================
+Subgroup discovery with a subset-adjusted quality, exponent $a=0.5$, and a stratified, BH-corrected
+holdout test finds interpretable RM blind spots at close to the nominal false-alarm rate. It
+recovers planted slices far more often than WRAcc, a regression tree, an embedding clusterer or a
+fixed bias list. Across 105 RMs the dominant shared blind spot is a failure to prefer the shorter,
+plainer answer, and RM-level failures of these slices replicate on 43,175 pairs from 9 other
+sources. A first counterfactual test shows that a strong RM without mined slices is not fooled by
+padding or formal vocabulary. Whether the slices are causal for the RMs that have them awaits the
+second run.
+
+\section*{Acknowledgment}
+\todo{acknowledgments, if any (omit if double-blind)}
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

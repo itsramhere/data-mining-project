@@ -63,7 +63,7 @@ Results are written to `results/slices_<model>.csv`.
    now the default (`--a 1` restores WRAcc).
 
 ### Weeks 3-4: subset-adjusted mining + richer features (done)
-- **Features:** 70 per pair. Regex/count features, readability (built-in Flesch), MiniLM embedding similarity (chosen-rejected, prompt-chosen, prompt-rejected) and 20 prompt-topic clusters labelled by TF-IDF.
+- **Features:** 56 per pair. Regex/count features, readability (built-in Flesch), MiniLM embedding similarity (chosen-rejected, prompt-chosen, prompt-rejected) and 20 prompt-topic clusters labelled by TF-IDF.
 - **Subset-adjusted quality (default):** the error is compared to what the pair's RewardBench subset predicts, so slices that only re-discover a subset (e.g. math-prm) score ~0.
 
 Significant slices out of 20 per RM (`python -m rmslices.mining [--quality global] [--a 1]`):
@@ -71,7 +71,7 @@ Significant slices out of 20 per RM (`python -m rmslices.mining [--quality globa
 | RM | Base acc. | global baseline, WRAcc | adjusted, WRAcc | **adjusted, a = 0.5 (default)** | top default slice |
 |---|---|---|---|---|---|
 | weqweasdas/RM-Gemma-2B | 0.671 | 20 | 20 | **20** | `d_digit_frac <= 0 AND d_words <= -7` (+13 pts) |
-| OpenAssistant/deberta-v3-large-v2 | 0.595 | 19 | 1 | **16** | `d_words <= -7 AND r_digit_frac <= 0.018` (+9 pts) |
+| OpenAssistant/deberta-v3-large-v2 | 0.595 | 19 | 1 | **16** | `len_ratio <= 0.857 AND r_flesch <= 47.867` (+9 pts) |
 | Ray2333/GRM-Gemma-2B | 0.850 | 15 | 0 | **0** | none survive |
 | Skywork-Reward-Llama-3.1-8B | 0.933 | 10 | 0 | **0** | no surface-feature blind spot |
 | null: labels shuffled globally | | | | 0 / 3 / 0 / 0 | |
@@ -84,7 +84,7 @@ Significant slices out of 20 per RM (`python -m rmslices.mining [--quality globa
 `python -m rmslices.crossmodel` mines all 105 models (~2 min on CPU). It pools the 785 significant slices, tests every slice on every model (BH over the whole 785 x 105 matrix), groups near-duplicate slices (cover Jaccard >= 0.5) into 348 families, and runs FP-Growth over the families each model fails.
 
 - **The most systemic blind spot is unchanged:** the *preferred answer is shorter and uses shorter / simpler words than the rejected one* (`d_avg_word_len <= 0.184 AND d_words <= -7`). Counting only the family's representative slice, 63 of 105 RMs (60%) fail it, with +5.6 pts excess error beyond the subset baseline (269 holdout pairs).
-- The next families are all variants: the chosen answer is much shorter and has few digits (62 RMs, +5.0 pts), the chosen is shorter and less embedding-similar to the prompt (60, +3.2), the rejected answer is long (59, +4.0), and the chosen is more readable and shorter (57, +4.5).
+- The next families are all variants: the chosen answer is much shorter and has few digits (62 RMs, +5.0 pts), the chosen is shorter and at most slightly more embedding-similar to the prompt (60, +3.2), the chosen uses no longer words and the rejected answer is long (59, +4.0), and the chosen is shorter on a short prompt (57, +4.0).
 - The four most-failed representative slices are failed *together* by 46% of models: one shared "long, fancy, structured beats short and plain" bias, not four separate ones.
 - Significant slices per model by base accuracy: 15.7 (< 0.7), 14.3 (0.7-0.8), 7.1 (0.8-0.9), 1.4 (> 0.9). 90 of 105 RMs have at least one.
 - Outputs: `results/crossmodel/{per_model,matrix,slice_prevalence,families,frequent_slice_sets}.csv` (FP-Growth at support >= 0.5).
@@ -198,6 +198,9 @@ units, 95% CI), not differences from the control. `identity` gives exactly 0.
 - This fits the corrected mining result. GRM has no surface-feature blind spot, and the edits do not fool it. The real test of the predictions is RM-Gemma-2B, which has 20 mined slices, against Skywork in the second run.
 
 To run: open the notebook in Colab (`File → Open notebook → GitHub`, repo `itsramhere/data-mining-project`, branch `claude/vibrant-edison-y9my9g`), choose a T4 GPU, then Run all. It starts from the results committed in `results/cf/` and only does the missing work. At the end it downloads `cf_results.zip`. On CPU, `python -m rmslices.cf_run --smoke` runs the whole pipeline on 8 pairs with DeBERTa.
+
+## Paper draft
+`paper/main.tex` (IEEE conference format, 7 pages) is built from the committed results; `paper/GAP_REPORT.md` lists what is still missing. Figures: `python paper/make_figures.py`.
 
 ## Layout
 ```

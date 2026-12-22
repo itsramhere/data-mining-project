@@ -27,3 +27,9 @@ results/ablation/*
 !results/ablation/runs.csv
 !results/cf/
 cf_results.zip
+# LaTeX build files
+paper/*.aux
+paper/*.log
+paper/*.bbl
+paper/*.blg
+paper/*.out
