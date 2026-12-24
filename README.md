@@ -202,6 +202,10 @@ To run: open the notebook in Colab (`File → Open notebook → GitHub`, repo `i
 ## Paper draft
 `paper/main.tex` (IEEE conference format, 7 pages) is built from the committed results; `paper/GAP_REPORT.md` lists what is still missing. Figures: `python paper/make_figures.py`.
 
+## Contributors
+- [itsramhere](https://github.com/itsramhere) (Ramarathinam Iyer V V): project author
+- Claude (Anthropic): coding and writing assistant
+
 ## Layout
 ```
 src/rmslices/data.py      # loading, (id, subset) join, verification vs official numbers
